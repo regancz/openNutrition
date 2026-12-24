@@ -47,6 +47,13 @@ export interface GarminExerciseSets {
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
 
+/** A day the calendar has: `2026-02-30` and `2026-13-45` have the shape of a day and are none. */
+function isDay(date: string): boolean {
+  if (!ISO_DATE.test(date)) return false
+  const parsed = new Date(date + 'T00:00:00Z')
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date
+}
+
 /** A plain object, or null for anything else (an array is not one). */
 function obj(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null
@@ -63,14 +70,29 @@ function str(value: unknown): string | null {
 }
 
 /** Grams as kilograms, to a tenth: Garmin's 30399 g of muscle is 30.4 kg. */
+function toKg(grams: number): number {
+  return Math.round((grams / 1000) * 10) / 10
+}
+
+/** The same, for a field Garmin may not have sent. */
 function kg(grams: unknown): number | null {
   const g = num(grams)
-  return g === null ? null : Math.round((g / 1000) * 10) / 10
+  return g === null ? null : toKg(g)
 }
 
 /** A reading Garmin measured: it writes a negative number (-1, -2) where it measured nothing, and zero is a reading. */
 function measured(value: number | null): number | null {
   return value !== null && value >= 0 ? value : null
+}
+
+/** An object with no field in it: Garmin sends one where it has nothing to say. */
+function isEmptyObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.keys(value).length === 0
+}
+
+/** Nothing to store: every field of the row is null, or an object Garmin left empty. */
+function isNothing(row: object): boolean {
+  return Object.values(row).every((value: unknown) => value === null || isEmptyObject(value))
 }
 
 /** One row per day Garmin weighed the person; a day without a weight, or with one no body has, is left out. */
@@ -82,9 +104,10 @@ export function parseWeightRange(raw: unknown): GarminWeightDay[] {
     const w = obj(obj(summary)?.latestWeight)
     if (!w) continue
     const date = str(w.calendarDate)
-    const weightKg = kg(w.weight)
-    if (!date || !ISO_DATE.test(date) || weightKg === null || weightKg < 20 || weightKg > 400) continue
-    days.push({ date, weightKg, bodyFat: num(w.bodyFat), muscleMassKg: kg(w.muscleMass), boneMassKg: kg(w.boneMass), bodyWater: num(w.bodyWater), visceralFat: num(w.visceralFat) })
+    const grams = num(w.weight)
+    // weighed in grams, before the tenth of a kilogram: 19 960 g is under 20 kg whatever it rounds to
+    if (!date || !isDay(date) || grams === null || grams < 20_000 || grams > 400_000) continue
+    days.push({ date, weightKg: toKg(grams), bodyFat: num(w.bodyFat), muscleMassKg: kg(w.muscleMass), boneMassKg: kg(w.boneMass), bodyWater: num(w.bodyWater), visceralFat: num(w.visceralFat) })
   }
   return days
 }
@@ -103,13 +126,13 @@ export function parseDailySummary(raw: unknown): GarminDailySummary {
   }
 }
 
-/** The night as Garmin scored it, or null when the day carries no sleep at all. */
+/** The night as Garmin scored it, or null when the day carries no sleep, or none that could be read. */
 export function parseSleep(raw: unknown): GarminSleep | null {
   const top = obj(raw)
   const dto = obj(top?.dailySleepDTO)
   if (!top || !dto) return null
   const overall = obj(obj(dto.sleepScores)?.overall)
-  return {
+  const night: GarminSleep = {
     score: num(overall?.value),
     qualifier: str(overall?.qualifierKey),
     durationSec: num(dto.sleepTimeSeconds),
@@ -125,19 +148,21 @@ export function parseSleep(raw: unknown): GarminSleep | null {
     hrvStatus: str(top.hrvStatus),
     bodyBatteryChange: num(top.bodyBatteryChange),
   }
+  return isNothing(night) ? null : night
 }
 
-/** The overnight HRV summary, with Garmin's baseline kept as it came. */
+/** The overnight HRV summary, with Garmin's baseline kept as it came; null when there is none to store. */
 export function parseHrv(raw: unknown): GarminHrv | null {
   const summary = obj(obj(raw)?.hrvSummary)
   if (!summary) return null
-  return {
+  const hrv: GarminHrv = {
     status: str(summary.status),
     lastNightMs: num(summary.lastNightAvg),
     weeklyAvgMs: num(summary.weeklyAvg),
     lastNight5MinHighMs: num(summary.lastNight5MinHigh),
     baseline: summary.baseline ?? null,
   }
+  return isNothing(hrv) ? null : hrv
 }
 
 /** Body Battery over the day: the level column, wherever the descriptors say it is. */
@@ -149,30 +174,30 @@ function parseBodyBattery(d: Record<string, unknown> | null): GarminBodyBattery 
   if (level < 0) return null
   const column = num(obj(descriptors[level])?.index) ?? level
   const readings = rows.map((row) => (Array.isArray(row) ? num(row[column]) : null)).filter((n): n is number => n !== null)
-  if (!readings.length) return null
-  // a negative level is Garmin's way of saying it measured nothing at that moment
-  const levels = readings.filter((n) => n >= 0)
-  if (!levels.length) return { min: null, max: null, current: null }
-  return { min: Math.min(...levels), max: Math.max(...levels), current: levels[levels.length - 1] }
+  const levels = readings.map(measured).filter((n): n is number => n !== null)
+  if (!levels.length) return null
+  // a reduce, not a spread: a series long enough to overflow the argument list must not throw
+  const { min, max } = levels.reduce((acc, n) => ({ min: Math.min(acc.min, n), max: Math.max(acc.max, n) }), { min: levels[0], max: levels[0] })
+  return { min, max, current: levels[levels.length - 1] }
 }
 
 /** Stress and Body Battery for the day; either is null when the day has none to give. */
 export function parseStress(raw: unknown): { stress: GarminStress | null; bodyBattery: GarminBodyBattery | null } {
   const d = obj(raw)
-  const avg = num(d?.avgStressLevel)
-  const max = num(d?.maxStressLevel)
-  return { stress: avg === null && max === null ? null : { avg: measured(avg), max: measured(max) }, bodyBattery: parseBodyBattery(d) }
+  const stress: GarminStress = { avg: measured(num(d?.avgStressLevel)), max: measured(num(d?.maxStressLevel)) }
+  return { stress: isNothing(stress) ? null : stress, bodyBattery: parseBodyBattery(d) }
 }
 
-/** VO2 max, training status and load balance; the two maps are kept as Garmin sent them. */
+/** VO2 max, training status and load balance; the two maps are kept as Garmin sent them, and null stands for none of it. */
 export function parseTrainingStatus(raw: unknown): GarminTraining | null {
   const d = obj(raw)
   if (!d) return null
-  const vo2Max = num(obj(obj(d.mostRecentVO2Max)?.generic)?.vo2MaxPreciseValue)
-  const status = obj(d.mostRecentTrainingStatus)?.latestTrainingStatusData ?? null
-  const loadBalance = obj(d.mostRecentTrainingLoadBalance)?.metricsTrainingLoadBalanceDTOMap ?? null
-  if (vo2Max === null && status === null && loadBalance === null) return null
-  return { vo2Max, status, loadBalance }
+  const training: GarminTraining = {
+    vo2Max: num(obj(obj(d.mostRecentVO2Max)?.generic)?.vo2MaxPreciseValue),
+    status: obj(d.mostRecentTrainingStatus)?.latestTrainingStatusData ?? null,
+    loadBalance: obj(d.mostRecentTrainingLoadBalance)?.metricsTrainingLoadBalanceDTOMap ?? null,
+  }
+  return isNothing(training) ? null : training
 }
 
 /** One row per activity Garmin listed; a row that has no id, date, name or type is left out. */
@@ -187,7 +212,7 @@ export function parseActivities(raw: unknown): GarminActivityRow[] {
     const date = start ? start.slice(0, 10) : null
     const name = str(a.activityName)
     const type = str(obj(a.activityType)?.typeKey)
-    if (!activityId || !date || !ISO_DATE.test(date) || name === null || type === null) continue
+    if (!activityId || !date || !isDay(date) || name === null || type === null) continue
     const duration = num(a.duration)
     rows.push({
       activityId,

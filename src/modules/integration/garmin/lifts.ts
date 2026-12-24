@@ -1,10 +1,12 @@
 // Garmin's own exercise names for the lifts openGym tracks, mapped to openGym's short keys (`LIFTS`
 // in @/lib/training). An activity keeps the name Garmin sent; whoever reads the lifts asks here for
 // the key, so one lift is one entry however the two sources name it.
-import type { LIFTS } from '@/lib/training'
+
+/** The short names openGym gives the lifts it tracks. `LIFTS` is typed `Record<string, string>`, so it lends no union of its own. */
+export type LiftKey = 'bench' | 'squat' | 'deadlift' | 'ohp' | 'row' | 'rdl' | 'incline' | 'frontSquat' | 'dbBench' | 'dbIncline' | 'legPress' | 'hipThrust'
 
 /** Garmin's exercise-name enum to a key of LIFTS. A name that is not here is not a lift we track. */
-export const GARMIN_LIFT_KEYS: Record<string, keyof typeof LIFTS> = {
+export const GARMIN_LIFT_KEYS = {
   BARBELL_BENCH_PRESS: 'bench',
   BENCH_PRESS: 'bench',
   SMITH_MACHINE_BENCH_PRESS: 'bench',
@@ -35,4 +37,9 @@ export const GARMIN_LIFT_KEYS: Record<string, keyof typeof LIFTS> = {
   LEG_PRESS: 'legPress',
   BARBELL_HIP_THRUST_WITH_BENCH: 'hipThrust',
   BARBELL_HIP_THRUST_ON_FLOOR: 'hipThrust',
+} as const satisfies Record<string, LiftKey>
+
+/** The key openGym tracks this Garmin exercise under, or null when it tracks none. */
+export function liftKeyFor(exercise: string): LiftKey | null {
+  return (GARMIN_LIFT_KEYS as Record<string, LiftKey | undefined>)[exercise] ?? null
 }

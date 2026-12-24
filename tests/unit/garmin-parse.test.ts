@@ -3,7 +3,7 @@
 // and the sets of a strength session. Every fixture below is a payload as Garmin sends it, handed
 // to the parsers as `unknown`; nothing here touches a database or the network.
 import { describe, expect, it } from 'vitest'
-import { GARMIN_LIFT_KEYS } from '@/modules/integration/garmin/lifts'
+import { GARMIN_LIFT_KEYS, liftKeyFor } from '@/modules/integration/garmin/lifts'
 import { parseActivities, parseDailySummary, parseExerciseSets, parseHrv, parseSleep, parseStress, parseTrainingStatus, parseWeightRange } from '@/modules/integration/garmin/parse'
 import { LIFTS, e1rm } from '@/lib/training'
 
@@ -128,6 +128,16 @@ describe('parseWeightRange', () => {
     const raw = { dailyWeightSummaries: [{ latestWeight: { calendarDate: '2026-12-18', weight: 20000 } }, { latestWeight: { calendarDate: '2026-12-19', weight: 400000 } }] }
     expect(parseWeightRange(raw).map((d) => d.weightKg)).toEqual([20, 400])
   })
+
+  it('weighs in grams before it rounds, so 19 960 g and 400 040 g are no weights', () => {
+    const raw = { dailyWeightSummaries: [{ latestWeight: { calendarDate: '2026-12-18', weight: 19960 } }, { latestWeight: { calendarDate: '2026-12-19', weight: 400040 } }] }
+    expect(parseWeightRange(raw)).toEqual([])
+  })
+
+  it('has no day for a date the calendar does not have', () => {
+    const raw = { dailyWeightSummaries: [{ latestWeight: { calendarDate: '2026-02-30', weight: 64500 } }, { latestWeight: { calendarDate: '2026-13-45', weight: 64500 } }] }
+    expect(parseWeightRange(raw)).toEqual([])
+  })
 })
 
 describe('parseDailySummary', () => {
@@ -165,14 +175,18 @@ describe('parseSleep', () => {
     })
   })
 
-  it('has no night without a sleep DTO, and nulls for fields of the wrong type', () => {
+  it('has no night without a sleep DTO, and none when every field of one is unreadable', () => {
     expect(parseSleep(null)).toBeNull()
     expect(parseSleep({})).toBeNull()
     expect(parseSleep({ dailySleepDTO: null, restingHeartRate: 52 })).toBeNull()
-    expect(parseSleep({ dailySleepDTO: { sleepScores: { overall: { value: '82' } }, sleepTimeSeconds: '27000' }, hrvStatus: 7 })).toEqual({
+    expect(parseSleep({ dailySleepDTO: { sleepScores: { overall: { value: '82' } }, sleepTimeSeconds: '27000' }, hrvStatus: 7 })).toBeNull()
+  })
+
+  it('nulls a field of the wrong type and keeps the rest of the night', () => {
+    expect(parseSleep({ dailySleepDTO: { sleepScores: { overall: { value: '82', qualifierKey: 'GOOD' } }, sleepTimeSeconds: 27000, deepSleepSeconds: '5400' }, hrvStatus: 7 })).toEqual({
       score: null,
-      qualifier: null,
-      durationSec: null,
+      qualifier: 'GOOD',
+      durationSec: 27000,
       deepSec: null,
       lightSec: null,
       remSec: null,
@@ -195,10 +209,14 @@ describe('parseHrv', () => {
     expect(out?.baseline).toBe(HRV.hrvSummary.baseline)
   })
 
-  it('has no summary without one, and nulls for fields of the wrong type', () => {
+  it('has no summary without one, and none when every field of one is unreadable', () => {
     expect(parseHrv(null)).toBeNull()
     expect(parseHrv({})).toBeNull()
-    expect(parseHrv({ hrvSummary: { status: 1, lastNightAvg: '48' } })).toEqual({ status: null, lastNightMs: null, weeklyAvgMs: null, lastNight5MinHighMs: null, baseline: null })
+    expect(parseHrv({ hrvSummary: { status: 1, lastNightAvg: '48' } })).toBeNull()
+  })
+
+  it('nulls a field of the wrong type and keeps the rest of the summary', () => {
+    expect(parseHrv({ hrvSummary: { status: 'BALANCED', lastNightAvg: '48' } })).toEqual({ status: 'BALANCED', lastNightMs: null, weeklyAvgMs: null, lastNight5MinHighMs: null, baseline: null })
   })
 })
 
@@ -231,7 +249,7 @@ describe('parseStress', () => {
   })
 
   it('reads a negative stress level as not measured, and keeps a level of zero', () => {
-    expect(parseStress({ avgStressLevel: -1, maxStressLevel: -2 })).toEqual({ stress: { avg: null, max: null }, bodyBattery: null })
+    expect(parseStress({ avgStressLevel: -1, maxStressLevel: -2 })).toEqual({ stress: null, bodyBattery: null })
     expect(parseStress({ avgStressLevel: 0, maxStressLevel: 0 })).toEqual({ stress: { avg: 0, max: 0 }, bodyBattery: null })
   })
 
@@ -259,7 +277,13 @@ describe('parseStress', () => {
           [1766547600000, 1, -2, 2],
         ],
       }),
-    ).toEqual({ stress: null, bodyBattery: { min: null, max: null, current: null } })
+    ).toEqual({ stress: null, bodyBattery: null })
+  })
+
+  it('reads a series far longer than a day of readings has, without throwing', () => {
+    const rows = Array.from({ length: 150_000 }, (_, i) => [1766544000000 + i * 1000, 1, i % 100, 2])
+    const out = parseStress({ bodyBatteryValueDescriptorsDTOList: STRESS.bodyBatteryValueDescriptorsDTOList, bodyBatteryValuesArray: rows })
+    expect(out.bodyBattery).toEqual({ min: 0, max: 99, current: 99 })
   })
 })
 
@@ -279,7 +303,11 @@ describe('parseTrainingStatus', () => {
     expect(parseTrainingStatus(null)).toBeNull()
     expect(parseTrainingStatus({})).toBeNull()
     expect(parseTrainingStatus({ mostRecentVO2Max: {}, mostRecentTrainingStatus: {} })).toBeNull()
-    expect(parseTrainingStatus({ mostRecentVO2Max: { generic: { vo2MaxPreciseValue: '52.3' } }, mostRecentTrainingStatus: { latestTrainingStatusData: {} } })).toEqual({ vo2Max: null, status: {}, loadBalance: null })
+    expect(parseTrainingStatus({ mostRecentVO2Max: { generic: { vo2MaxPreciseValue: '52.3' } }, mostRecentTrainingStatus: { latestTrainingStatusData: {} } })).toBeNull()
+  })
+
+  it('keeps an empty map beside a number, and nulls a field of the wrong type', () => {
+    expect(parseTrainingStatus({ mostRecentVO2Max: { generic: { vo2MaxPreciseValue: 52.3 } }, mostRecentTrainingStatus: { latestTrainingStatusData: {} } })).toEqual({ vo2Max: 52.3, status: {}, loadBalance: null })
   })
 })
 
@@ -295,6 +323,15 @@ describe('parseActivities', () => {
     expect(parseActivities(null)).toEqual([])
     expect(parseActivities({})).toEqual([])
     expect(parseActivities([null, 'run', { activityId: 1, startTimeLocal: '2026-12-24 06:09:18', activityType: {} }])).toEqual([])
+  })
+
+  it('has no row for a start time that is no day of the calendar', () => {
+    const raw = [
+      { activityId: 1, activityName: 'Yesterday', startTimeLocal: 'yesterday 06:09:18', activityType: { typeKey: 'running' } },
+      { activityId: 2, activityName: 'No such day', startTimeLocal: '2026-02-30 06:09:18', activityType: { typeKey: 'running' } },
+      { activityId: 3, activityName: 'Month thirteen', startTimeLocal: '2026-13-45 06:09:18', activityType: { typeKey: 'running' } },
+    ]
+    expect(parseActivities(raw)).toEqual([])
   })
 })
 
@@ -340,6 +377,14 @@ describe('parseExerciseSets', () => {
     expect(out.sets).toBe(3)
     expect(out.volumeKg).toBe(900)
     expect(out.lifts).toEqual([])
+  })
+
+  it('keeps the volume and the estimate unrounded', () => {
+    const out = parseExerciseSets({ exerciseSets: [bench(3, 60050)] })
+    expect(out.volumeKg).toBe((60050 / 1000) * 3)
+    expect(out.volumeKg).toBeCloseTo(180.15, 10)
+    expect(out.lifts[0].e1rm).toBe(e1rm(60050 / 1000, 3))
+    expect(out.lifts[0].e1rm).toBeCloseTo(66.055, 10)
   })
 
   it('reads a payload that is nothing but the list of sets', () => {
@@ -392,5 +437,15 @@ describe('GARMIN_LIFT_KEYS', () => {
 
   it('only ever names a lift openGym knows', () => {
     for (const key of Object.values(GARMIN_LIFT_KEYS)) expect(Object.values(LIFTS)).toContain(key)
+  })
+})
+
+describe('liftKeyFor', () => {
+  it('finds the key of an exercise openGym tracks, and none for one it does not', () => {
+    expect(liftKeyFor('BARBELL_BENCH_PRESS')).toBe('bench')
+    expect(liftKeyFor('LEG_PRESS')).toBe('legPress')
+    expect(liftKeyFor('BARBELL_HIP_THRUST_ON_FLOOR')).toBe('hipThrust')
+    expect(liftKeyFor('LEG_CURL')).toBeNull()
+    expect(liftKeyFor('')).toBeNull()
   })
 })
