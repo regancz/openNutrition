@@ -3,9 +3,11 @@
 // A session is the trio of values a signed-in Garmin client carries. It is stored in
 // garmin_links.session_cipher as AES-256-GCM: base64 of iv (12 bytes) | authTag (16 bytes) | ciphertext.
 // The key is 32 random bytes the server creates for itself once and keeps in app_config, so a fresh
-// server needs no setup and a database dump alone gives no tokens. Each seal is bound to the account
-// it was made for: the user id goes in as additional authenticated data, so a cipher copied from one
-// row into another does not open. Nothing here ever logs, returns or quotes a token: opening a seal
+// server needs no setup. That key is in the same database as the seals it opens, so it is a secret
+// like any other and has to be treated like a password: a dump of garmin_links on its own gives no
+// tokens, and a seal copied into another account's row does not open, but whoever holds the key can
+// open every seal. Each seal is bound to the account it was made for: the user id goes in as
+// additional authenticated data. Nothing here ever logs, returns or quotes a token: opening a seal
 // that was tampered with, or with the wrong key, fails with one plain message that says no more than
 // that.
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'

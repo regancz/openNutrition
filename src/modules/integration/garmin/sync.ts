@@ -69,6 +69,11 @@ interface ConnectDeps {
   client?: GarminClient
   fetchImpl?: typeof fetch
   now?: Date
+  /**
+   * `false` keeps the first import from starting behind the answer. A test that hands in its own
+   * client never starts one, whatever it says here: that run would have no fake to answer it.
+   */
+  startSync?: boolean
 }
 
 /** Seal a fresh session for this account and put it on the link, before it is used again. */
@@ -98,9 +103,16 @@ function readProfile(raw: unknown): { displayName: string; remoteName: string | 
   return { displayName: profile.displayName, remoteName: typeof profile.fullName === 'string' && profile.fullName ? profile.fullName : null }
 }
 
-/** A path that answers 404 has nothing for what was asked: a day without data, an activity deleted a moment ago. */
+/**
+ * A path that answers 404 or 400 has nothing for what was asked: a day without data, a day that has
+ * not come yet (the window reaches a day past UTC today), an activity deleted a moment ago. Garmin
+ * answers 404 for the first two and 400 for the last, so both are read as no data rather than as a
+ * failure that ends the run.
+ */
 function hasNoData(e: unknown): boolean {
-  return e instanceof HttpError && e.code === 'garmin_unreachable' && (e.details as { status?: unknown } | null)?.status === 404
+  if (!(e instanceof HttpError) || e.code !== 'garmin_unreachable') return false
+  const status = (e.details as { status?: unknown } | null)?.status
+  return status === 404 || status === 400
 }
 
 /** One call, read by its parser; what Garmin has nothing for answers null, and the run goes on. */
@@ -235,7 +247,9 @@ export async function status(db: Db, userId: string): Promise<GarminStatus> {
 /**
  * Link an account from the ticket the user pasted. One request stream per account: this refuses while
  * a sync or another connect holds the account, or while it is being unlinked, and holds the account
- * itself until its last request is made, so that a run started in the middle of it is refused.
+ * itself until its last request is made, so that a run started in the middle of it is refused. Once
+ * the hold is released the first import starts in the background: Settings says it is running from
+ * the moment the link exists, so something has to be running, and the answer does not wait for it.
  */
 export async function connect(db: Db, userId: string, input: z.infer<typeof connectSchema>, deps: ConnectDeps = {}): Promise<GarminStatus & { changed: number }> {
   const { region } = input
@@ -248,10 +262,16 @@ export async function connect(db: Db, userId: string, input: z.infer<typeof conn
   // held from here to the last request, so that a run started in the middle of this one is refused
   // rather than overlapping its requests and its link row
   connecting.add(userId)
+  let linked = false
   try {
-    return await runConnect(db, userId, region, input.ticket, deps)
+    const answer = await runConnect(db, userId, region, input.ticket, deps)
+    linked = true
+    return answer
   } finally {
     connecting.delete(userId)
+    // the account is free again, so the run is not refused as busy; a failure of it is already on the
+    // link, and the answer above was made without waiting for any of it
+    if (linked && deps.client === undefined && deps.startSync !== false) void sync(db, userId).catch(() => {})
   }
 }
 
@@ -259,7 +279,7 @@ export async function connect(db: Db, userId: string, input: z.infer<typeof conn
  * The connect itself: the ticket for a session, the session sealed and stored, and one day pulled as
  * a live check. The session is stored before any data is pulled: a ticket works once, so a hiccup
  * while reading data must not cost the person another sign-in. Today's daily summary is the first
- * day of the history; the history itself is imported by the next sync.
+ * day of the history; the history itself is imported by the run `connect` starts once this one is over.
  */
 async function runConnect(db: Db, userId: string, region: GarminRegion, pasted: string, deps: ConnectDeps): Promise<GarminStatus & { changed: number }> {
   const ticket = extractTicket(pasted)
@@ -276,6 +296,11 @@ async function runConnect(db: Db, userId: string, region: GarminRegion, pasted: 
   const client = deps.client ?? createGarminClient({ region, session: current.session, refresh, onSession, fetchImpl: deps.fetchImpl })
   const { displayName, remoteName } = readProfile(await client.profile())
 
+  // the same Garmin account signing in again (a new session, not a new person): what was imported
+  // stays imported, so the run that follows reads the last days instead of the whole history again
+  const [previous] = await db.select({ displayName: garminLinks.displayName, backfilledAt: garminLinks.backfilledAt, imported: garminLinks.imported }).from(garminLinks).where(eq(garminLinks.userId, userId))
+  const same = previous && previous.displayName === displayName ? previous : null
+
   const values = {
     region,
     sessionCipher: sealSession(secret, current.session, userId),
@@ -284,9 +309,9 @@ async function runConnect(db: Db, userId: string, region: GarminRegion, pasted: 
     remoteName,
     lastSyncAt: null,
     lastError: null,
-    imported: 0,
+    imported: same?.imported ?? 0,
     needsReauth: false,
-    backfilledAt: null,
+    backfilledAt: same?.backfilledAt ?? null,
   }
   await db.insert(garminLinks).values({ userId, ...values }).onConflictDoUpdate({ target: garminLinks.userId, set: values })
   lastAttempt.delete(userId)
@@ -368,7 +393,14 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
   try {
     // one session for the whole run, re-sealed whenever Garmin hands out a fresher one
     const secret = await garminSecret(db)
-    let session = openSession(secret, link.sessionCipher, userId)
+    // a seal this server cannot open is a session it cannot use, which is the refused session all
+    // over again: the person signs in once more, instead of a run that fails every fifteen minutes
+    let session: GarminSession
+    try {
+      session = openSession(secret, link.sessionCipher, userId)
+    } catch {
+      throw new HttpError(401, 'garmin_session_rejected', 'The stored Garmin session could not be opened')
+    }
     const keep = async (fresh: { session: GarminSession; expiresAt: Date }) => {
       session = fresh.session
       await storeSession(db, secret, userId, fresh.session, fresh.expiresAt)
@@ -460,14 +492,15 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
     for (let page = 0; page < ACTIVITY_PAGES && !readToTheEnd; page++) {
       checkCancelled()
       const raw = await client.activities(page * ACTIVITY_PAGE, ACTIVITY_PAGE)
-      // an answer that is no list at all is not read as "Garmin has none": stop, and prune nothing
-      if (raw !== null && !Array.isArray(raw)) break
+      // only a list is an answer. A 204 or an empty body says nothing about what Garmin has, so it is
+      // not read as "Garmin has none": the run stops here and prunes nothing
+      if (!Array.isArray(raw)) break
       const rows = parseActivities(raw)
       listed.push(...rows)
       const oldest = rows.reduce((earliest, row) => (row.date < earliest ? row.date : earliest), rows[0]?.date ?? to)
-      // a short page is the end of the list, and so is a page that reaches past the window; a 204 or
-      // an empty body means Garmin has none
-      readToTheEnd = raw === null || raw.length < ACTIVITY_PAGE || oldest < historyFrom
+      // a short page is the end of the list, and so is a page that reaches past the window; any other
+      // page leaves more to read, and what has not been read yet must not be pruned below
+      readToTheEnd = raw.length < ACTIVITY_PAGE || oldest < historyFrom
     }
     const seen = new Set<string>()
     for (const row of listed) {
@@ -494,7 +527,10 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
       await db.insert(garminActivities).values({ userId, activityId: row.activityId, ...values }).onConflictDoUpdate({ target: [garminActivities.userId, garminActivities.activityId], set: values })
       changed++
     }
-    // an activity Garmin dropped goes only when the whole window was read: a list cut short must not delete what was not asked for
+    // an activity Garmin dropped goes only when the whole window was read: a list cut short must not
+    // delete what was not asked for. This leans on Garmin paging newest first: a full page whose
+    // oldest activity is still inside the window means older pages are still to come, so the run
+    // keeps reading and prunes nothing until the list ends or a page reaches past the window
     checkCancelled()
     if (readToTheEnd) {
       const held = await db

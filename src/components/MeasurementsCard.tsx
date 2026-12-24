@@ -10,6 +10,7 @@ import { SwipeRow } from '@/components/SwipeRow'
 import { DatePill, NumberInput, Sheet, Skeleton, errorText, toast } from '@/components/ui'
 import { api, invalidate, useApi } from '@/lib/client/api'
 import { addDays, localISO, relDay } from '@/lib/client/format'
+import { newestBodyFatDay } from '@/lib/garmin'
 import { CM_PER_IN, MEASURE_KINDS, navyBodyFat, waistToHeight, type MeasureKind } from '@/lib/measurements'
 import type { MessageKey } from '@/i18n'
 
@@ -54,10 +55,10 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
   const tapeDate = [latest('neck')?.date, latest('waist')?.date].filter(Boolean).sort().at(-1)
   const measuredNewer = !!latest('bodyFat') && !!tapeDate && latest('bodyFat')!.date >= tapeDate
   const navy = measuredNewer ? null : navyBodyFat(profile?.sex, profile?.heightCm, { neck: latest('neck')?.value, waist: latest('waist')?.value, hips: latest('hips')?.value })
-  // the newest day the scale sent: its body fat, read-only, and never one of the measurements above,
-  // so the tape estimate and its "measured is newer" test stay as they were
-  const scale = !body.error && body.data?.linked ? body.data.days.at(-1) : undefined
-  const scaleFat = scale && scale.bodyFat !== null ? { date: scale.date, bodyFat: scale.bodyFat } : null
+  // the newest day the scale sent a body fat for, read-only, and never one of the measurements above,
+  // so the tape estimate and its "measured is newer" test stay as they were. A day the scale weighed
+  // without measuring a body fat must not hide the last day that has one.
+  const scaleFat = !body.error && body.data?.linked ? newestBodyFatDay(body.data.days) : null
   // started on the tape but the estimate cannot be made yet: say what is missing
   const navyMissing = navy !== null || measuredNewer || (!latest('neck') && !latest('waist'))
     ? []

@@ -1,14 +1,16 @@
 'use client'
-// Today, as Garmin recorded it: last night's sleep and HRV, the day's Body Battery, resting heart
-// rate, steps and active energy, and the activities of the day. Read-only: nothing here starts a
-// sync, and no number on this card feeds a target. No linked account, no answer at all (the app on
-// the phone alone has no Garmin route) or no day for today: the card is not drawn.
+// Today, as Garmin recorded it: last night's sleep and HRV, the day's Body Battery, stress, resting
+// heart rate, steps, active energy, VO2 max, the training status, and the activities of the day.
+// Read-only: nothing here starts a sync, and no number on this card feeds a target. No linked
+// account, no answer at all (the app on the phone alone has no Garmin route) or no day for today:
+// the card is not drawn.
 import { useApp } from '@/components/AppProvider'
 import Icon from '@/components/Icon'
 import { useApi } from '@/lib/client/api'
 import { localISO } from '@/lib/client/format'
+import { trainingStatusOf } from '@/lib/garmin'
 // the shapes the day is stored in; type imports, erased at compile time, so no server module reaches the client bundle
-import type { GarminBodyBattery, GarminHrv, GarminSleep } from '@/db/schema'
+import type { GarminBodyBattery, GarminHrv, GarminSleep, GarminStress, GarminTraining } from '@/db/schema'
 
 interface GarminActivity {
   activityId: string
@@ -27,9 +29,12 @@ interface GarminToday {
     rhr: number | null
     steps: number | null
     activeKcal: number | null
+    vo2Max: number | null
     sleep: GarminSleep | null
     hrv: GarminHrv | null
     bodyBattery: GarminBodyBattery | null
+    stress: GarminStress | null
+    training: GarminTraining | null
   } | null
   activities: GarminActivity[]
 }
@@ -52,7 +57,7 @@ export function GarminCard() {
   const { day, activities } = answer
 
   const lines: Line[] = []
-  const { sleep, hrv, bodyBattery } = day
+  const { sleep, hrv, bodyBattery, stress } = day
   if (sleep && (sleep.score !== null || sleep.durationSec !== null)) {
     const minutes = sleep.durationSec !== null ? Math.round(sleep.durationSec / 60) : null
     lines.push({
@@ -74,7 +79,21 @@ export function GarminCard() {
   if (day.rhr !== null) lines.push({ key: 'rhr', title: t('gm.card.rhr'), value: `${fmt.num(day.rhr, 0)} bpm` })
   if (day.steps !== null) lines.push({ key: 'steps', title: t('gm.card.steps'), value: fmt.num(day.steps, 0) })
   if (day.activeKcal !== null) lines.push({ key: 'kcal', title: t('gm.card.activeKcal'), value: fmt.energy(day.activeKcal) })
-  // a day Garmin filled in with something this card does not show (a weigh-in, stress) draws nothing
+  // stress: the average is the number, and both ends are named when Garmin sent both
+  if (stress && (stress.avg !== null || stress.max !== null)) {
+    const shown = stress.avg ?? stress.max
+    lines.push({
+      key: 'stress',
+      title: t('gm.card.stress'),
+      sub: stress.avg !== null && stress.max !== null ? t('gm.card.stressRange', { avg: fmt.num(stress.avg, 0), max: fmt.num(stress.max, 0) }) : undefined,
+      value: shown !== null ? fmt.num(shown, 0) : undefined,
+    })
+  }
+  if (day.vo2Max !== null) lines.push({ key: 'vo2max', title: t('gm.card.vo2Max'), value: fmt.num(day.vo2Max, 1) })
+  // Garmin's own word for the day, when its status map carries one
+  const status = trainingStatusOf(day.training)
+  if (status) lines.push({ key: 'status', title: t('gm.card.trainingStatus'), value: status })
+  // a day Garmin filled in with something this card does not show (a weigh-in, the load balance) draws nothing
   if (!lines.length && !activities.length) return null
 
   return (

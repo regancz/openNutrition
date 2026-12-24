@@ -85,6 +85,9 @@ function measured(value: number | null): number | null {
   return value !== null && value >= 0 ? value : null
 }
 
+/** A reading of a field Garmin may not have measured: the number, or null where it measured nothing. */
+const reading = (value: unknown): number | null => measured(num(value))
+
 /** An object with no field in it: Garmin sends one where it has nothing to say. */
 function isEmptyObject(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.keys(value).length === 0
@@ -107,7 +110,7 @@ export function parseWeightRange(raw: unknown): GarminWeightDay[] {
     const grams = num(w.weight)
     // weighed in grams, before the tenth of a kilogram: 19 960 g is under 20 kg whatever it rounds to
     if (!date || !isDay(date) || grams === null || grams < 20_000 || grams > 400_000) continue
-    days.push({ date, weightKg: toKg(grams), bodyFat: num(w.bodyFat), muscleMassKg: kg(w.muscleMass), boneMassKg: kg(w.boneMass), bodyWater: num(w.bodyWater), visceralFat: num(w.visceralFat) })
+    days.push({ date, weightKg: toKg(grams), bodyFat: reading(w.bodyFat), muscleMassKg: kg(w.muscleMass), boneMassKg: kg(w.boneMass), bodyWater: reading(w.bodyWater), visceralFat: reading(w.visceralFat) })
   }
   return days
 }
@@ -122,7 +125,7 @@ export function parseDailySummary(raw: unknown): GarminDailySummary {
     activeKcal: num(d.activeKilocalories),
     bmrKcal: num(d.bmrKilocalories),
     intensityMinutes: moderate === null && vigorous === null ? null : (moderate ?? 0) + (vigorous ?? 0),
-    rhr: num(d.restingHeartRate),
+    rhr: reading(d.restingHeartRate),
   }
 }
 
@@ -133,20 +136,20 @@ export function parseSleep(raw: unknown): GarminSleep | null {
   if (!top || !dto) return null
   const overall = obj(obj(dto.sleepScores)?.overall)
   const night: GarminSleep = {
-    score: num(overall?.value),
+    score: reading(overall?.value),
     qualifier: str(overall?.qualifierKey),
-    durationSec: num(dto.sleepTimeSeconds),
-    deepSec: num(dto.deepSleepSeconds),
-    lightSec: num(dto.lightSleepSeconds),
-    remSec: num(dto.remSleepSeconds),
-    awakeSec: num(dto.awakeSleepSeconds),
-    avgHr: num(dto.avgHeartRate),
-    avgSpO2: num(dto.averageSpO2Value),
-    avgRespiration: num(dto.averageRespirationValue),
-    restingHr: num(top.restingHeartRate),
-    avgOvernightHrv: num(top.avgOvernightHrv),
+    durationSec: reading(dto.sleepTimeSeconds),
+    deepSec: reading(dto.deepSleepSeconds),
+    lightSec: reading(dto.lightSleepSeconds),
+    remSec: reading(dto.remSleepSeconds),
+    awakeSec: reading(dto.awakeSleepSeconds),
+    avgHr: reading(dto.avgHeartRate),
+    avgSpO2: reading(dto.averageSpO2Value),
+    avgRespiration: reading(dto.averageRespirationValue),
+    restingHr: reading(top.restingHeartRate),
+    avgOvernightHrv: reading(top.avgOvernightHrv),
     hrvStatus: str(top.hrvStatus),
-    bodyBatteryChange: num(top.bodyBatteryChange),
+    bodyBatteryChange: reading(top.bodyBatteryChange),
   }
   return isNothing(night) ? null : night
 }
@@ -157,9 +160,9 @@ export function parseHrv(raw: unknown): GarminHrv | null {
   if (!summary) return null
   const hrv: GarminHrv = {
     status: str(summary.status),
-    lastNightMs: num(summary.lastNightAvg),
-    weeklyAvgMs: num(summary.weeklyAvg),
-    lastNight5MinHighMs: num(summary.lastNight5MinHigh),
+    lastNightMs: reading(summary.lastNightAvg),
+    weeklyAvgMs: reading(summary.weeklyAvg),
+    lastNight5MinHighMs: reading(summary.lastNight5MinHigh),
     baseline: summary.baseline ?? null,
   }
   return isNothing(hrv) ? null : hrv

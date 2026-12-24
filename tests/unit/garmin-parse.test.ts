@@ -399,6 +399,39 @@ describe('parseExerciseSets', () => {
   })
 })
 
+describe('Garmin\'s not-measured numbers', () => {
+  it('reads a negative number as nothing measured in every number the card and the scale row show', () => {
+    // the scale row: a day with a weight and nothing measured beside it
+    expect(parseWeightRange({ dailyWeightSummaries: [{ latestWeight: { calendarDate: '2026-12-18', weight: 64500, bodyFat: -1, bodyWater: -2, visceralFat: -1 } }] })).toEqual([
+      { date: '2026-12-18', weightKg: 64.5, bodyFat: null, muscleMassKg: null, boneMassKg: null, bodyWater: null, visceralFat: null },
+    ])
+    // the day's resting heart rate, where zero is a reading
+    expect(parseDailySummary({ restingHeartRate: -1 }).rhr).toBeNull()
+    expect(parseDailySummary({ restingHeartRate: 0 }).rhr).toBe(0)
+    // last night: what was measured stays, what was not is gone
+    expect(parseSleep({ dailySleepDTO: { sleepScores: { overall: { value: 82, qualifierKey: 'GOOD' } }, sleepTimeSeconds: -1, deepSleepSeconds: -1, lightSleepSeconds: -1, remSleepSeconds: -1, awakeSleepSeconds: -1, avgHeartRate: 55, averageSpO2Value: -1, averageRespirationValue: -1 }, restingHeartRate: -1, avgOvernightHrv: -1, hrvStatus: 'BALANCED', bodyBatteryChange: -1 })).toEqual({
+      score: 82,
+      qualifier: 'GOOD',
+      durationSec: null,
+      deepSec: null,
+      lightSec: null,
+      remSec: null,
+      awakeSec: null,
+      avgHr: 55,
+      avgSpO2: null,
+      avgRespiration: null,
+      restingHr: null,
+      avgOvernightHrv: null,
+      hrvStatus: 'BALANCED',
+      bodyBatteryChange: null,
+    })
+    // a night with nothing measured in it at all is no night
+    expect(parseSleep({ dailySleepDTO: { sleepScores: { overall: { value: -1 } }, sleepTimeSeconds: -1, avgHeartRate: -1 }, avgOvernightHrv: -1 })).toBeNull()
+    // and the HRV summary
+    expect(parseHrv({ hrvSummary: { status: 'BALANCED', lastNightAvg: -1, weeklyAvg: -2, lastNight5MinHigh: -1, baseline: { lowUpper: 30 } } })).toEqual({ status: 'BALANCED', lastNightMs: null, weeklyAvgMs: null, lastNight5MinHighMs: null, baseline: { lowUpper: 30 } })
+  })
+})
+
 describe('GARMIN_LIFT_KEYS', () => {
   it('maps the names of Garmin\'s own taxonomy to the lifts openGym tracks', () => {
     expect(GARMIN_LIFT_KEYS).toEqual({

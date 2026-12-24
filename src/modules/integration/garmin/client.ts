@@ -104,6 +104,7 @@ export function createGarminClient(o: GarminClientOptions): GarminClient {
       return await fetchImpl(`${base}${path}`, {
         method: 'GET',
         headers: { ...NATIVE_HEADERS, Accept: 'application/json', Authorization: `Bearer ${session.diToken}` },
+        redirect: 'error', // the bearer token must never follow a redirect to another host
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       })
     } catch {

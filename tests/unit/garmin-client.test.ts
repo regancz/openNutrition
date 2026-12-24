@@ -74,6 +74,8 @@ describe('createGarminClient', () => {
     const [input, init] = f.mock.calls[0]
     expect(String(input)).toBe(`${BASE}/userprofile-service/socialProfile`)
     expect(init?.method).toBe('GET')
+    // the bearer token must never follow a redirect to another host, as the token request does not either
+    expect(init?.redirect).toBe('error')
     // the Headers API lowercases every name, so these are the ten headers and no others
     expect(Object.fromEntries([...new Headers(init?.headers)])).toEqual({
       'user-agent': 'GCM-Android-5.23',

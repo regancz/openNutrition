@@ -327,7 +327,9 @@ describe('connect', () => {
       throw new Error(`unexpected request to ${url}`)
     })
 
-    const s = await connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { fetchImpl, now: NOW })
+    // startSync: false, because this test is about the live check; the run that follows a connect is
+    // the next test's
+    const s = await connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { fetchImpl, now: NOW, startSync: false })
 
     // the check went through on the refreshed token, so today's row is there
     expect(s.changed).toBe(1)
@@ -336,6 +338,77 @@ describe('connect', () => {
     const link = await linkOf(id)
     expect(openSession(await garminSecret(db), link.sessionCipher, id)).toEqual(rotated)
     expect(link.tokenExpiresAt!.getTime() - Date.now()).toBeGreaterThan(3600_000) // the rotated pair's two hours, not the first one's
+  })
+
+  it('starts the first import behind the answer, once the connect no longer holds the account', async () => {
+    const id = await account()
+    // the connect talks to Garmin through the fetch it is handed; the run it starts afterwards has no
+    // client of its own, so it goes through the global one, which is held on its first request
+    const connectFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.startsWith('https://diauth.garmin.com')) return new Response(JSON.stringify({ access_token: SESSION.diToken, refresh_token: SESSION.diRefreshToken, expires_in: 3600 }), { status: 200 })
+      if (url.includes('/userprofile-service/socialProfile')) return new Response(JSON.stringify({ displayName: DISPLAY_NAME, fullName: 'Ada Lovelace' }), { status: 200 })
+      if (url.includes('/usersummary-service/')) return new Response(JSON.stringify(DAILY_SUMMARY), { status: 200 })
+      throw new Error(`unexpected request to ${url}`)
+    })
+    let open: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      open = () => resolve()
+    })
+    const runFetch = vi.fn<typeof fetch>(async () => {
+      await gate
+      return new Response('', { status: 500 })
+    })
+    vi.stubGlobal('fetch', runFetch)
+
+    // the answer comes back while the run is still held on its first request: the connect does not wait
+    const s = await connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { fetchImpl: connectFetch, now: NOW })
+
+    expect(s).toMatchObject({ linked: true, backfilling: true })
+    await until(() => runFetch.mock.calls.length === 1)
+    expect(String(runFetch.mock.calls[0][0])).toContain('/weight-service/weight/range/')
+    // nothing of the run has been written yet, and the account is no longer held
+    expect((await linkOf(id)).lastSyncAt).toBeNull()
+    open()
+    // the run was the only one, and its failure is on the link where the settings page reads it
+    await until(async () => (await linkOf(id)).lastError !== null)
+    expect(runFetch).toHaveBeenCalledTimes(1)
+    expect((await linkOf(id)).lastSyncAt).toBeNull()
+    expect((await linkOf(id)).needsReauth).toBe(false)
+  })
+
+  it('keeps the imported history when the same account signs in again, and starts over for another', async () => {
+    const id = await account()
+    const before = await linked(id)
+    const fake = fakeClient({ summary: DAILY_SUMMARY })
+
+    const s = await connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: fake.client, fetchImpl: tokenEndpoint(), now: NOW })
+
+    // the same Garmin account: no second backfill of 400 days, and the old session's reason is gone
+    expect(s.backfilling).toBe(false)
+    let link = await linkOf(id)
+    expect(link.backfilledAt).toEqual(before.backfilledAt)
+    expect(link.needsReauth).toBe(false)
+    expect(link.lastError).toBeNull()
+
+    // a live check that fails must not zero the count of imported days either
+    await db.update(garminLinks).set({ imported: 42 }).where(eq(garminLinks.userId, id))
+    const failing = fakeClient()
+    failing.client.dailySummary = async () => {
+      throw new HttpError(502, 'garmin_unreachable', 'Garmin did not answer')
+    }
+    await expect(connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: failing.client, fetchImpl: tokenEndpoint(), now: NOW })).rejects.toMatchObject({ status: 502, code: 'garmin_unreachable' })
+    link = await linkOf(id)
+    expect(link.imported).toBe(42)
+    expect(link.backfilledAt).toEqual(before.backfilledAt)
+
+    // another Garmin account on the same row: nothing of the first one's history is kept
+    const other = fakeClient({ profile: { displayName: 'someone-else', fullName: 'Other Person' }, summary: DAILY_SUMMARY })
+    await connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: other.client, fetchImpl: tokenEndpoint(), now: NOW })
+
+    link = await linkOf(id)
+    expect(link.displayName).toBe('someone-else')
+    expect(link.backfilledAt).toBeNull()
   })
 
   it('refuses to connect while a sync is running: one request stream per account', async () => {
@@ -707,6 +780,95 @@ describe('sync', () => {
     expect(fake.calls.activities).toBe(1) // not ten pages
     expect((await activitiesOf(id)).map((r) => r.activityId)).toEqual(['900']) // nothing added, nothing pruned
     expect(out.removed).toBe(0)
+  })
+
+  it('reads no body as no answer: an activity list that answers null prunes nothing', async () => {
+    const id = await account()
+    await linked(id)
+    await db.insert(garminActivities).values({ userId: id, activityId: '900', date: '2026-12-22', type: 'running', name: 'Morning' })
+    // no activities payload: the path answers null, as it does for a 204 or an empty body
+    const fake = fakeClient()
+
+    const out = await sync(db, id, { client: fake.client, now: NOW })
+
+    expect(fake.calls.activities).toBe(1) // it stopped reading: the list was never read to its end
+    expect((await activitiesOf(id)).map((r) => r.activityId)).toEqual(['900'])
+    expect(out.removed).toBe(0)
+    expect((await linkOf(id)).lastError).toBeNull()
+  })
+
+  it('still prunes when Garmin answers with an empty list', async () => {
+    const id = await account()
+    await linked(id)
+    await db.insert(garminActivities).values({ userId: id, activityId: '900', date: '2026-12-22', type: 'running', name: 'Morning' })
+    const fake = fakeClient({ activities: [] })
+
+    const out = await sync(db, id, { client: fake.client, now: NOW })
+
+    expect(fake.calls.activities).toBe(1)
+    expect(await activitiesOf(id)).toEqual([])
+    expect(out.removed).toBe(1)
+  })
+
+  it('keeps reading while a full page is still inside the window, and prunes nothing it has not seen', async () => {
+    const id = await account()
+    await linked(id)
+    await db.insert(garminActivities).values({ userId: id, activityId: '900', date: '2026-12-22', type: 'running', name: 'Dropped by Garmin' })
+    // ten full pages, every activity inside the window (the same hundred ids over and over): Garmin
+    // never reaches past the window, so the run never reads to the end of the list
+    const hundred = Array.from({ length: 100 }, (_, n) => activity(1000 + n, '2026-12-22', 'running'))
+    const fake = fakeClient({ activities: Array.from({ length: 1000 }, (_, n) => hundred[n % 100]) })
+
+    const out = await sync(db, id, { client: fake.client, now: NOW })
+
+    expect(fake.asked.activities).toEqual(Array.from({ length: 10 }, (_, page) => [page * 100, 100]))
+    // what Garmin no longer lists is still here: it was never asked for
+    expect((await activitiesOf(id)).map((r) => r.activityId)).toContain('900')
+    expect(out.removed).toBe(0)
+    expect((await linkOf(id)).lastError).toBeNull()
+  })
+
+  it('asks for a new sign-in when the stored seal cannot be opened', async () => {
+    const id = await account()
+    await linked(id)
+    // a cipher this server cannot open: a tampered row, or one sealed with a key that is gone
+    await db.update(garminLinks).set({ sessionCipher: 'not-a-seal-this-server-can-open' }).where(eq(garminLinks.userId, id))
+    const fake = fakeClient({ weight: weightRange([TODAY, 80.4]) })
+
+    const e = await refusal(() => sync(db, id, { client: fake.client, now: NOW }))
+
+    expect(e).toMatchObject({ status: 401, code: 'garmin_reauth' })
+    expect(fake.calls).toEqual(NO_CALLS) // no data call, and no token request
+    const link = await linkOf(id)
+    expect(link.needsReauth).toBe(true)
+    expect(link.lastError).toBeTruthy()
+    for (const secret of SECRETS) expect(JSON.stringify([e.message, e.details, link.lastError])).not.toContain(secret)
+    // and no page retries it: a refused session waits for the person
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchImpl)
+    await syncIfStale(db, id)
+    await tick()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('reads a 400 from the day past UTC today as no data, and finishes the run', async () => {
+    const id = await account()
+    await linked(id)
+    const fake = fakeClient({ summary: DAILY_SUMMARY, stress: STRESS })
+    // Garmin answers 400 for a day that has not come yet, and the window reaches a day past UTC today
+    fake.client.stress = async (date) => {
+      if (date === TOMORROW) throw new HttpError(502, 'garmin_unreachable', 'Garmin did not answer that request', { status: 400 })
+      return STRESS
+    }
+
+    await sync(db, id, { client: fake.client, now: NOW })
+
+    const rows = await daysOf(id)
+    expect(rows).toHaveLength(5)
+    expect(rows[0]).toMatchObject({ date: '2026-12-21', steps: 9204, stress: { avg: 28, max: 74 } })
+    // the day that has not come yet keeps what it was given, and no stress
+    expect(rows.at(-1)).toMatchObject({ date: TOMORROW, steps: 9204, stress: null, bodyBattery: null })
+    expect((await linkOf(id)).lastError).toBeNull()
   })
 
   it('reads a day past UTC today, so an account east of UTC keeps its own today', async () => {

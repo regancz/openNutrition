@@ -12,9 +12,15 @@ Settings, Garmin. Three steps:
 2. When Garmin sends you back, copy the whole address of that page from the browser bar.
 3. Paste it here and press Connect. A ticket works once, so do it right away.
 
-The first import then runs by itself and can take a few minutes; Settings says so while it does.
-From then on a sync starts when you open Today or the calendar and the last one is older than three
-hours, and in the background at start-up and every six hours after that.
+The first import then starts by itself and can take a quarter of an hour or more: about 91 days of
+wellness data are read one request at a time, 1.5 seconds apart, and the activities and weigh-ins
+come last. Settings says so while it does. From then on a sync starts when you open Today or the
+calendar and the last one is older than three hours, and in the background at start-up and every six
+hours after that.
+
+This uses Garmin's consumer API for personal use, not a Garmin business integration: it is the same
+API Garmin's own phone app calls, for one person's own account, and nothing here is offered as a
+service for other people's accounts.
 
 ## Regions
 
@@ -47,6 +53,11 @@ Garmin's energy numbers (active, resting, an activity's) never enter a target.
 ## What is not synced
 
 - **Garmin's own food log is never imported.** The daily summary's `consumedKilocalories` is not read.
+- **The time of day of an activity is not kept.** `garmin_activities` stores the date only: Garmin's
+  start time is a local wall-clock string with no timezone, and the account's timezone is not stored
+  here, so it cannot be turned into a moment without inventing one. Two things that openGym's timed
+  workouts feed are therefore missing on a Garmin day: the "usual start" time on Today, and the fuel
+  hint that goes with it.
 - **Training readiness** is not parsed in v1: the payload was not available when the parsers were
   written. VO2 max and the training status come from the training status path instead.
 - **Body Battery charged and drained** are not in the stress payload and are left out.
@@ -89,9 +100,11 @@ typed into Garmin's page and never sent here.
 
 A ticket works once, and only an address on Garmin's own sign-in hosts over https is accepted, so
 another site cannot make the server spend one. The session is sealed with AES-256-GCM under a key the
-server creates for itself and keeps in `app_config`, bound to the account it was made for: a database
-dump alone gives no tokens. A session, a token or a ticket is never logged, never in an error message
-and never in an API response.
+server creates for itself and keeps in `app_config`, bound to the account it was made for. So a dump
+of `garmin_links` alone gives no tokens, and a seal copied into another account's row does not open.
+The key is in the same database as the seals it opens, so `app_config` has to be treated like a
+password: whoever holds that key can open every seal. A session, a token or a ticket is never logged,
+never in an error message and never in an API response.
 
 ## Troubleshooting
 
@@ -100,12 +113,13 @@ and never in an API response.
   while keeping the data and connect again. If it keeps happening, that path is not one this build
   may read.
 - **Empty training readiness.** Not read in v1, so there is nothing to show. That is expected.
-- **"Garmin no longer accepts this sign-in" (`needsReauth`).** The stored session was refused, for
-  example after a password change. Settings shows a row to unlink and keep your data; connect again
-  and the history is imported anew. No page retries a refused session.
+- **"Garmin no longer accepts this sign-in" (`needsReauth`).** The stored session was refused, or this
+  server could no longer open it, for example after a password change. Settings shows a row to unlink
+  and keep your data; connect again and the import carries on from where it was instead of reading
+  the whole history again. No page retries a refused session.
 - **"That is not a Garmin sign-in ticket."** Copy the whole address of the page Garmin sent you back
   to, right after signing in: a ticket works once.
 - **"A sync or a connect is already running for this account."** One request stream per account. Try
   again in a moment.
-- **The first import takes minutes.** Settings says so while it runs; the Today card fills in as the
-  days arrive.
+- **The first import takes a quarter of an hour or more.** Settings says so while it runs; the Today
+  card fills in as the days arrive.

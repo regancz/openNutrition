@@ -54,7 +54,8 @@ function GarminPanel() {
     }
   }
   return (
-    <Section title={t('gm.title')} footer={t('gm.footer')}>
+    // the notice is part of the section whether or not an account is linked: it says what this integration is
+    <Section title={t('gm.title')} footer={<>{t('gm.footer')}<br />{t('gm.notice')}</>}>
       {!data ? (
         <div className="skeleton" style={{ height: 120 }} />
       ) : data.linked ? (
