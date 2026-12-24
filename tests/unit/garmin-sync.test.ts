@@ -9,12 +9,15 @@ import { bodyWeights, garminActivities, garminDays, garminLinks, users } from '@
 import { freshDb } from '../helpers'
 import { HttpError } from '@/server/http'
 import type { GarminClient } from '@/modules/integration/garmin/client'
+import { parseHrv, parseSleep, parseStress, parseTrainingStatus } from '@/modules/integration/garmin/parse'
 import { garminSecret, openSession, sealSession, type GarminSession } from '@/modules/integration/garmin/session'
 import { signInUrl } from '@/modules/integration/garmin/tokens'
 import { connect, disconnect, linkedUserIds, sync, syncIfStale } from '@/modules/integration/garmin/sync'
 
 const NOW = new Date('2026-12-24T12:00:00.000Z')
 const TODAY = '2026-12-24'
+/** The upper edge of every read window: a day past UTC today, for an account east of UTC. */
+const TOMORROW = '2026-12-25'
 const DISPLAY_NAME = 'a1b2c3d4-e5f6-7890'
 const SESSION: GarminSession = { diToken: 'di-access-value', diRefreshToken: 'di-refresh-value', diClientId: 'GARMIN_CONNECT_MOBILE_ANDROID_DI_2025Q2' }
 const SECRETS = [SESSION.diToken, SESSION.diRefreshToken]
@@ -61,11 +64,16 @@ async function linked(id: string, over: Partial<typeof garminLinks.$inferInsert>
 interface FakeState {
   weight?: unknown
   summary?: unknown
-  activities?: unknown[]
+  sleep?: unknown
+  hrv?: unknown
+  stress?: unknown
+  training?: unknown
+  /** a list is paged as Garmin pages it; anything else is handed back as the answer itself */
+  activities?: unknown[] | Record<string, unknown>
   sets?: Record<string, unknown>
-  /** the activity ids whose sets Garmin no longer has: that path answers 404 */
-  setsGone?: string[]
   profile?: unknown
+  /** the paths that answer 404: a per-day path by name, the sets of an activity as `exerciseSets:<id>` */
+  gone?: string[]
 }
 
 /**
@@ -91,6 +99,10 @@ function fakeClient(state: FakeState = {}, blockOnCall?: number) {
       await gate
     }
   }
+  /** Garmin's answer for a path it has nothing for: a 404, as the client reports it. */
+  const notFound = (path: string) => {
+    if (state.gone?.includes(path)) throw new HttpError(502, 'garmin_unreachable', 'Garmin did not answer that request', { status: 404 })
+  }
   const client: GarminClient = {
     profile: async () => {
       calls.profile++
@@ -107,39 +119,45 @@ function fakeClient(state: FakeState = {}, blockOnCall?: number) {
       calls.dailySummary++
       asked.dailySummary.push([displayName, date])
       await pass()
+      notFound('dailySummary')
       return state.summary ?? null
     },
     sleep: async () => {
       calls.sleep++
       await pass()
-      return null
+      notFound('sleep')
+      return state.sleep ?? null
     },
     hrv: async () => {
       calls.hrv++
       await pass()
-      return null
+      notFound('hrv')
+      return state.hrv ?? null
     },
     stress: async () => {
       calls.stress++
       await pass()
-      return null
+      notFound('stress')
+      return state.stress ?? null
     },
     trainingStatus: async () => {
       calls.trainingStatus++
       await pass()
-      return null
+      notFound('trainingStatus')
+      return state.training ?? null
     },
     activities: async (start, limit) => {
       calls.activities++
       asked.activities.push([start, limit])
       await pass()
-      return state.activities ? state.activities.slice(start, start + limit) : null
+      if (!Array.isArray(state.activities)) return state.activities ?? null
+      return state.activities.slice(start, start + limit)
     },
     exerciseSets: async (activityId) => {
       calls.exerciseSets++
       asked.exerciseSets.push(activityId)
       await pass()
-      if (state.setsGone?.includes(activityId)) throw new HttpError(502, 'garmin_unreachable', 'Garmin did not answer that request', { status: 404 })
+      notFound(`exerciseSets:${activityId}`)
       return state.sets?.[activityId] ?? null
     },
   }
@@ -153,6 +171,36 @@ const dataCalls = (calls: typeof NO_CALLS) => calls.weightRange + calls.dailySum
 const weightRange = (...days: [string, number][]) => ({ dailyWeightSummaries: days.map(([date, kg]) => ({ latestWeight: { calendarDate: date, weight: kg * 1000 } })) })
 
 const DAILY_SUMMARY = { totalSteps: 9204, totalDistanceMeters: 7420.5, activeKilocalories: 512, bmrKilocalories: 1520, restingHeartRate: 52, moderateIntensityMinutes: 30, vigorousIntensityMinutes: 12, consumedKilocalories: 2100 }
+
+const SLEEP = {
+  dailySleepDTO: { sleepScores: { overall: { value: 82, qualifierKey: 'GOOD' } }, sleepTimeSeconds: 27000, deepSleepSeconds: 5400, lightSleepSeconds: 15000, remSleepSeconds: 6000, awakeSleepSeconds: 600, avgHeartRate: 55, averageSpO2Value: 96, averageRespirationValue: 14.5 },
+  restingHeartRate: 52,
+  avgOvernightHrv: 48,
+  hrvStatus: 'BALANCED',
+  bodyBatteryChange: 18,
+}
+
+const HRV = { hrvSummary: { status: 'BALANCED', lastNightAvg: 48, weeklyAvg: 45, lastNight5MinHigh: 80, baseline: { lowUpper: 30, balancedLow: 38, balancedUpper: 60 } } }
+
+const STRESS = {
+  avgStressLevel: 28,
+  maxStressLevel: 74,
+  bodyBatteryValueDescriptorsDTOList: [
+    { key: 'timestamp', index: 0 },
+    { key: 'bodyBatteryStatus', index: 1 },
+    { key: 'bodyBatteryLevel', index: 2 },
+  ],
+  bodyBatteryValuesArray: [
+    [1766544000000, 1, 62, 2],
+    [1766547600000, 1, 41, 2],
+  ],
+}
+
+const TRAINING = {
+  mostRecentVO2Max: { generic: { vo2MaxPreciseValue: 48.6 } },
+  mostRecentTrainingStatus: { latestTrainingStatusData: { '2026-12-24': { trainingStatus: 'PRODUCTIVE' } } },
+  mostRecentTrainingLoadBalance: { metricsTrainingLoadBalanceDTOMap: { '2026-12-24': { monthlyLoadAerobic: 500 } } },
+}
 
 const activity = (id: number, date: string, typeKey: string) => ({ activityId: id, startTimeLocal: `${date}T07:30:00.0`, activityName: 'Morning', activityType: { typeKey }, duration: 3600, distance: 5000, calories: 400, averageHR: 120, maxHR: 150 })
 
@@ -289,6 +337,68 @@ describe('connect', () => {
     expect(openSession(await garminSecret(db), link.sessionCipher, id)).toEqual(rotated)
     expect(link.tokenExpiresAt!.getTime() - Date.now()).toBeGreaterThan(3600_000) // the rotated pair's two hours, not the first one's
   })
+
+  it('refuses to connect while a sync is running: one request stream per account', async () => {
+    const id = await account()
+    const before = await linked(id)
+    const fake = fakeClient({ weight: weightRange([TODAY, 80.4]) }, 2)
+    const run = sync(db, id, { client: fake.client, now: NOW })
+    await fake.blocked
+    const fetchImpl = tokenEndpoint()
+
+    const e = await refusal(() => connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: fakeClient().client, fetchImpl }))
+
+    expect(e).toMatchObject({ status: 409, code: 'garmin_sync_running' })
+    expect(fetchImpl).not.toHaveBeenCalled() // the ticket was not spent
+    // the run carries on with the session and the history it holds
+    fake.release()
+    await run
+    const link = await linkOf(id)
+    expect(link.sessionCipher).toBe(before.sessionCipher)
+    expect(link.backfilledAt).toEqual(before.backfilledAt)
+    expect(link.lastSyncAt).toEqual(NOW)
+  })
+
+  it('refuses to connect while an account is being unlinked: it does not come back', async () => {
+    const id = await account()
+    await linked(id)
+    const fake = fakeClient({ weight: weightRange([TODAY, 80.4]) }, 2)
+    const run = sync(db, id, { client: fake.client, now: NOW })
+    await fake.blocked
+    const unlinked = disconnect(db, id, true)
+    const fetchImpl = tokenEndpoint()
+
+    const e = await refusal(() => connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: fakeClient().client, fetchImpl }))
+
+    expect(e).toMatchObject({ status: 409, code: 'garmin_sync_cancelled' })
+    expect(fetchImpl).not.toHaveBeenCalled()
+    fake.release()
+    await expect(run).rejects.toMatchObject({ status: 409, code: 'garmin_sync_cancelled' })
+    await unlinked
+    expect(await db.select().from(garminLinks).where(eq(garminLinks.userId, id))).toHaveLength(0)
+  })
+
+  it('keeps what a sync stored for today when it reconnects: only the summary columns are written', async () => {
+    const id = await account()
+    await linked(id)
+    const kept = { sleep: parseSleep(SLEEP), hrv: parseHrv(HRV), stress: parseStress(STRESS).stress, bodyBattery: parseStress(STRESS).bodyBattery, training: parseTrainingStatus(TRAINING) }
+    await db.insert(garminDays).values({ userId: id, date: TODAY, weightKg: 80.4, steps: 1, rhr: 99, vo2Max: 47, ...kept })
+    const fake = fakeClient({ summary: DAILY_SUMMARY })
+
+    const s = await connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: fake.client, fetchImpl: tokenEndpoint(), now: NOW })
+
+    expect(s.changed).toBe(1)
+    const [day] = await daysOf(id)
+    // the summary columns are what Garmin says now
+    expect(day).toMatchObject({ steps: 9204, distanceM: 7420.5, activeKcal: 512, bmrKcal: 1520, intensityMinutes: 42, rhr: 52 })
+    // and everything a sync had stored for today is still there
+    expect(day).toMatchObject({ weightKg: 80.4, vo2Max: 47 })
+    expect(day.sleep).toEqual(kept.sleep)
+    expect(day.hrv).toEqual(kept.hrv)
+    expect(day.stress).toEqual(kept.stress)
+    expect(day.bodyBattery).toEqual(kept.bodyBattery)
+    expect(day.training).toEqual(kept.training)
+  })
 })
 
 describe('sync', () => {
@@ -344,8 +454,8 @@ describe('sync', () => {
 
     expect(first.changed).toBeGreaterThan(0)
     expect(first.removed).toBeGreaterThan(0)
-    // the last sync was an hour ago, so the window reaches three days back
-    expect(fake.asked.weightRange).toEqual([['2026-12-21', TODAY]])
+    // the last sync was an hour ago, so the window reaches three days back and a day ahead
+    expect(fake.asked.weightRange).toEqual([['2026-12-21', TOMORROW]])
     expect(asTriples(await weights(id))).toEqual([
       ['2026-12-01', 81.1, 'garmin'],
       ['2026-12-22', 80.4, 'garmin'],
@@ -418,7 +528,7 @@ describe('sync', () => {
   it('carries on when Garmin no longer has the sets of an activity it listed', async () => {
     const id = await account()
     await linked(id)
-    const fake = fakeClient({ activities: [activity(1, '2026-12-23', 'strength_training'), activity(2, '2026-12-22', 'running')], setsGone: ['1'] })
+    const fake = fakeClient({ activities: [activity(1, '2026-12-23', 'strength_training'), activity(2, '2026-12-22', 'running')], gone: ['exerciseSets:1'] })
 
     const out = await sync(db, id, { client: fake.client, now: NOW })
 
@@ -455,9 +565,9 @@ describe('sync', () => {
 
     await sync(db, id, { client: fake.client, now: NOW })
 
-    expect(fake.asked.weightRange).toEqual([['2025-11-20', TODAY]]) // 400 days, today included
-    expect(fake.calls.dailySummary).toBe(90)
-    expect(fake.calls.sleep).toBe(90)
+    expect(fake.asked.weightRange).toEqual([['2025-11-20', TOMORROW]]) // 400 days, and a day ahead
+    expect(fake.calls.dailySummary).toBe(91) // 90 days of wellness, and the day past UTC today
+    expect(fake.calls.sleep).toBe(91)
     expect(fake.asked.activities).toEqual([[0, 100]])
     expect((await activitiesOf(id)).map((r) => r.activityId)).toEqual(['1']) // the older one is outside the window
     // a weigh-in older than the wellness window keeps its weight and nothing else
@@ -470,8 +580,8 @@ describe('sync', () => {
     const before = fake.calls.dailySummary
     await sync(db, id, { client: fake.client, now: NOW })
 
-    expect(fake.asked.weightRange[1]).toEqual(['2026-12-21', TODAY])
-    expect(fake.calls.dailySummary - before).toBe(4)
+    expect(fake.asked.weightRange[1]).toEqual(['2026-12-21', TOMORROW])
+    expect(fake.calls.dailySummary - before).toBe(5)
     expect((await daysOf(id)).map((d) => d.date)).toEqual(['2026-06-07'])
     expect(asTriples(await weights(id))).toEqual([['2026-06-07', 80.4, 'garmin']])
   })
@@ -521,6 +631,117 @@ describe('sync', () => {
     await syncIfStale(db, backoff)
     await tick()
     expect(fetchImpl.mock.calls.length).toBe(before)
+  })
+  it('will not start a sync while an account is being unlinked', async () => {
+    const id = await account()
+    await linked(id)
+    const fake = fakeClient({ weight: weightRange([TODAY, 80.4]) }, 2)
+    const run = sync(db, id, { client: fake.client, now: NOW })
+    await fake.blocked
+    const unlinked = disconnect(db, id, true)
+    const other = fakeClient()
+
+    await expect(sync(db, id, { client: other.client, now: NOW })).rejects.toMatchObject({ status: 409, code: 'garmin_sync_cancelled' })
+
+    expect(other.calls).toEqual(NO_CALLS)
+    fake.release()
+    await expect(run).rejects.toMatchObject({ status: 409, code: 'garmin_sync_cancelled' })
+    await unlinked
+    expect(await db.select().from(garminLinks).where(eq(garminLinks.userId, id))).toHaveLength(0)
+  })
+
+  it('stores each wellness column from its own path', async () => {
+    const id = await account()
+    await linked(id)
+    const fake = fakeClient({ summary: DAILY_SUMMARY, sleep: SLEEP, hrv: HRV, stress: STRESS, training: TRAINING })
+
+    await sync(db, id, { client: fake.client, now: NOW })
+
+    const [day] = await daysOf(id)
+    expect(day.sleep).toEqual({ score: 82, qualifier: 'GOOD', durationSec: 27000, deepSec: 5400, lightSec: 15000, remSec: 6000, awakeSec: 600, avgHr: 55, avgSpO2: 96, avgRespiration: 14.5, restingHr: 52, avgOvernightHrv: 48, hrvStatus: 'BALANCED', bodyBatteryChange: 18 })
+    expect(day.hrv).toEqual({ status: 'BALANCED', lastNightMs: 48, weeklyAvgMs: 45, lastNight5MinHighMs: 80, baseline: { lowUpper: 30, balancedLow: 38, balancedUpper: 60 } })
+    expect(day.stress).toEqual({ avg: 28, max: 74 })
+    expect(day.bodyBattery).toEqual({ min: 41, max: 62, current: 41 })
+    expect(day.training).toEqual({ vo2Max: 48.6, status: { '2026-12-24': { trainingStatus: 'PRODUCTIVE' } }, loadBalance: { '2026-12-24': { monthlyLoadAerobic: 500 } } })
+    expect(day.vo2Max).toBe(48.6)
+    // and the summary keeps its own columns
+    expect(day).toMatchObject({ steps: 9204, distanceM: 7420.5, activeKcal: 512, bmrKcal: 1520, intensityMinutes: 42, rhr: 52 })
+  })
+
+  it('treats a 404 from a per-day path as no data: that column stays empty and the day survives', async () => {
+    const id = await account()
+    await linked(id)
+    const fake = fakeClient({ summary: DAILY_SUMMARY, sleep: SLEEP, gone: ['hrv'] })
+
+    await sync(db, id, { client: fake.client, now: NOW })
+
+    const rows = await daysOf(id)
+    expect(rows).toHaveLength(5) // the window, to a day past today
+    expect(rows[0]).toMatchObject({ date: '2026-12-21', steps: 9204, rhr: 52, hrv: null })
+    expect(rows[0].sleep).toMatchObject({ score: 82, qualifier: 'GOOD' })
+    expect((await linkOf(id)).lastError).toBeNull()
+  })
+
+  it('stores no sets when the sets path answers with nothing at all', async () => {
+    const id = await account()
+    await linked(id)
+    // no sets payload: the path answers null, as it does for a 204 or an empty body
+    const fake = fakeClient({ activities: [activity(1, '2026-12-23', 'strength_training')] })
+
+    await sync(db, id, { client: fake.client, now: NOW })
+
+    expect(fake.asked.exerciseSets).toEqual(['1'])
+    const [row] = await activitiesOf(id)
+    expect(row).toMatchObject({ activityId: '1', sets: null, volumeKg: null, lifts: null, setsRaw: null })
+  })
+
+  it('stops reading at once when the activity list is no list at all', async () => {
+    const id = await account()
+    await linked(id)
+    await db.insert(garminActivities).values({ userId: id, activityId: '900', date: '2026-12-22', type: 'running', name: 'Morning' })
+    const fake = fakeClient({ activities: { error: 'not a list' } })
+
+    const out = await sync(db, id, { client: fake.client, now: NOW })
+
+    expect(fake.calls.activities).toBe(1) // not ten pages
+    expect((await activitiesOf(id)).map((r) => r.activityId)).toEqual(['900']) // nothing added, nothing pruned
+    expect(out.removed).toBe(0)
+  })
+
+  it('reads a day past UTC today, so an account east of UTC keeps its own today', async () => {
+    const id = await account()
+    await linked(id)
+    const fake = fakeClient({
+      weight: weightRange([TOMORROW, 80.4], ['2026-12-26', 81]), // tomorrow is inside the window, the day after is not
+      activities: [activity(1, TOMORROW, 'running'), activity(2, '2026-12-26', 'running')],
+    })
+
+    await sync(db, id, { client: fake.client, now: NOW })
+
+    expect(fake.asked.weightRange).toEqual([['2026-12-21', TOMORROW]])
+    expect(asTriples(await weights(id))).toEqual([[TOMORROW, 80.4, 'garmin']])
+    expect((await daysOf(id)).map((d) => d.date)).toEqual([TOMORROW])
+    expect((await activitiesOf(id)).map((r) => r.activityId)).toEqual(['1'])
+  })
+
+  it('leaves a refused session alone: the reason stays, and no page retries it', async () => {
+    const id = await account()
+    await linked(id, { needsReauth: true, lastError: 'Garmin no longer accepts this session' })
+    const fake = fakeClient()
+
+    const e = await refusal(() => sync(db, id, { client: fake.client, now: NOW }))
+
+    expect(e).toMatchObject({ status: 401, code: 'garmin_reauth' })
+    expect(fake.calls).toEqual(NO_CALLS)
+    expect((await linkOf(id)).lastError).toBe('Garmin no longer accepts this session')
+
+    // and a page that would sync a stale link does not start a run that could only fail again
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchImpl)
+    await syncIfStale(db, id)
+    await tick()
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect((await linkOf(id)).lastError).toBe('Garmin no longer accepts this session')
   })
 })
 

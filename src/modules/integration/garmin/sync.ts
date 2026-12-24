@@ -111,13 +111,35 @@ interface Wellness {
 }
 
 /** What Garmin's five per-day paths say about one day. The daily summary is the one that needs the profile's name. */
-async function readDay(client: GarminClient, displayName: string | null, date: string): Promise<Wellness> {
+async function readDay(client: GarminClient, displayName: string | null, date: string, checkCancelled: () => void): Promise<Wellness> {
+  checkCancelled()
   const summary = displayName ? await askOrNothing(() => client.dailySummary(displayName, date), parseDailySummary) : null
+  checkCancelled()
   const sleep = await askOrNothing(() => client.sleep(date), parseSleep)
+  checkCancelled()
   const hrv = await askOrNothing(() => client.hrv(date), parseHrv)
+  checkCancelled()
   const { stress, bodyBattery } = (await askOrNothing(() => client.stress(date), parseStress)) ?? { stress: null, bodyBattery: null }
+  checkCancelled()
   const training = await askOrNothing(() => client.trainingStatus(date), parseTrainingStatus)
   return { summary, sleep, hrv, stress, bodyBattery, training }
+}
+
+/**
+ * The working sets of a strength activity. Garmin having none is not a failure: an activity deleted
+ * since the list was read answers 404, and a 204 or an empty body is no sets either. Both leave the
+ * activity without sets, and the run goes on.
+ */
+async function readSets(client: GarminClient, activityId: string, checkCancelled: () => void): Promise<ReturnType<typeof parseExerciseSets> | null> {
+  checkCancelled()
+  let raw: unknown
+  try {
+    raw = await client.exerciseSets(activityId)
+  } catch (e) {
+    if (hasNoData(e)) return null
+    throw e
+  }
+  return raw === null ? null : parseExerciseSets(raw)
 }
 
 /** The columns of a garmin_days row: a parser's null is a NULL, and nothing at all is not a row. */
@@ -213,6 +235,10 @@ export async function connect(
   const { region } = input
   // decided before anything is sent anywhere: this server speaks to Garmin's international service only
   if (region === 'cn') throw new HttpError(400, 'garmin_region_unsupported', 'Garmin China accounts cannot be connected')
+  // one request stream per account: a run under way holds the link row, and an account that is being
+  // unlinked must not come back
+  if (cancelled.has(userId)) throw stopError()
+  if (inFlight.has(userId)) throw new HttpError(409, 'garmin_sync_running', 'A Garmin sync is already running for this account')
   const ticket = extractTicket(input.ticket)
   const secret = await garminSecret(db)
   let current = await exchangeTicket({ region, ticket, fetchImpl: deps.fetchImpl })
@@ -246,7 +272,16 @@ export async function connect(
   let changed = 0
   try {
     const summary = await askOrNothing(() => client.dailySummary(displayName, today), parseDailySummary)
-    const day = dayValues(undefined, { summary, sleep: null, hrv: null, stress: null, bodyBattery: null, training: null })
+    // only the summary columns: reconnecting over a day a sync already stored must not clear its
+    // sleep, HRV, stress, training or weight
+    const day = {
+      rhr: summary?.rhr ?? null,
+      steps: summary?.steps ?? null,
+      distanceM: summary?.distanceM ?? null,
+      activeKcal: summary?.activeKcal ?? null,
+      bmrKcal: summary?.bmrKcal ?? null,
+      intensityMinutes: summary?.intensityMinutes ?? null,
+    }
     if (!nothingToStore(day)) {
       await db
         .insert(garminDays)
@@ -283,10 +318,10 @@ export async function disconnect(db: Db, userId: string, removeImported: boolean
 
 /** One sync per account at a time: a second caller gets the run that is already under way. */
 export function sync(db: Db, userId: string, deps: { client?: GarminClient; now?: Date } = {}): Promise<{ changed: number; removed: number }> {
+  // an account that is being unlinked: nothing starts, and nothing joins a run that is about to stop
+  if (cancelled.has(userId)) return Promise.reject(stopError())
   const running = inFlight.get(userId)
   if (running) return running
-  // a disconnect is under way: nothing starts while the link and its rows are being removed
-  if (cancelled.has(userId)) return Promise.reject(stopError())
   lastAttempt.set(userId, Date.now())
   const run = runSync(db, userId, deps).finally(() => inFlight.delete(userId))
   inFlight.set(userId, run)
@@ -296,12 +331,12 @@ export function sync(db: Db, userId: string, deps: { client?: GarminClient; now?
 async function runSync(db: Db, userId: string, deps: { client?: GarminClient; now?: Date }): Promise<{ changed: number; removed: number }> {
   const [link] = await db.select().from(garminLinks).where(eq(garminLinks.userId, userId))
   if (!link) throw new HttpError(404, 'garmin_not_linked', 'Garmin is not connected')
+  // a session Garmin has refused is not offered again: the person signs in once more, and the reason
+  // already on the link is the one they see
+  if (link.needsReauth) throw new HttpError(401, 'garmin_reauth', 'Garmin needs you to sign in again')
   const now = deps.now ?? new Date()
   const { region } = link
   try {
-    // a session Garmin has refused is not offered again: the person signs in once more
-    if (link.needsReauth) throw new HttpError(401, 'garmin_reauth', 'Garmin needs you to sign in again')
-
     // one session for the whole run, re-sealed whenever Garmin hands out a fresher one
     const secret = await garminSecret(db)
     let session = openSession(secret, link.sessionCipher, userId)
@@ -319,8 +354,10 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
       if (cancelled.has(userId)) throw stopError()
     }
 
-    // the windows: the last sync and three days more, or the whole history the first time round
+    // the windows: the last sync and three days more, or the whole history the first time round; the
+    // upper edge is a day past UTC today, so an account east of UTC keeps its own today
     const today = iso(now)
+    const to = shift(today, 1)
     const backfilling = link.backfilledAt === null
     const since = link.lastSyncAt ? shift(iso(link.lastSyncAt), -OVERLAP_DAYS) : today
     const wellnessFrom = backfilling ? shift(today, -(BACKFILL_WELLNESS_DAYS - 1)) : clamp(since, shift(today, -(BACKFILL_WELLNESS_DAYS - 1)), today)
@@ -331,11 +368,11 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
     // weight and body composition: one request for the whole window
     checkCancelled()
     const weighIns = new Map<string, GarminWeightDay>()
-    for (const weighIn of parseWeightRange(await client.weightRange(historyFrom, today))) if (weighIn.date >= historyFrom && weighIn.date <= today) weighIns.set(weighIn.date, weighIn)
+    for (const weighIn of parseWeightRange(await client.weightRange(historyFrom, to))) if (weighIn.date >= historyFrom && weighIn.date <= to) weighIns.set(weighIn.date, weighIn)
 
     // days: the per-day paths for the wellness window, and only the weigh-ins for the days before it
     checkCancelled()
-    const stored = new Map((await db.select().from(garminDays).where(and(eq(garminDays.userId, userId), gte(garminDays.date, historyFrom), lte(garminDays.date, today)))).map((day) => [day.date, day]))
+    const stored = new Map((await db.select().from(garminDays).where(and(eq(garminDays.userId, userId), gte(garminDays.date, historyFrom), lte(garminDays.date, to)))).map((day) => [day.date, day]))
     const dropDay = async (date: string) => {
       if (!stored.has(date)) return
       await db.delete(garminDays).where(and(eq(garminDays.userId, userId), eq(garminDays.date, date)))
@@ -352,9 +389,9 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
         await dropDay(date)
       }
     }
-    for (const date of daysBetween(wellnessFrom, today)) {
+    for (const date of daysBetween(wellnessFrom, to)) {
       checkCancelled()
-      const wellness = await readDay(client, link.displayName, date)
+      const wellness = await readDay(client, link.displayName, date, checkCancelled)
       checkCancelled()
       const values = dayValues(weighIns.get(date), wellness)
       if (nothingToStore(values)) await dropDay(date)
@@ -382,7 +419,7 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
       }
     }
     checkCancelled()
-    const gone = local.filter((weight) => weight.source === 'garmin' && weight.date >= historyFrom && weight.date <= today && !weighIns.has(weight.date)).map((weight) => weight.id)
+    const gone = local.filter((weight) => weight.source === 'garmin' && weight.date >= historyFrom && weight.date <= to && !weighIns.has(weight.date)).map((weight) => weight.id)
     if (gone.length) {
       await db.delete(bodyWeights).where(inArray(bodyWeights.id, gone))
       removed += gone.length
@@ -394,21 +431,22 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
     for (let page = 0; page < ACTIVITY_PAGES && !readToTheEnd; page++) {
       checkCancelled()
       const raw = await client.activities(page * ACTIVITY_PAGE, ACTIVITY_PAGE)
+      // an answer that is no list at all is not read as "Garmin has none": stop, and prune nothing
+      if (raw !== null && !Array.isArray(raw)) break
       const rows = parseActivities(raw)
       listed.push(...rows)
-      const oldest = rows.reduce((earliest, row) => (row.date < earliest ? row.date : earliest), rows[0]?.date ?? today)
-      // a short page is the end of the list, and so is a page that reaches past the window; a 204 or an
-      // empty body means Garmin has none, while any other answer that is no list at all is not trusted
-      readToTheEnd = raw === null || (Array.isArray(raw) && (raw.length < ACTIVITY_PAGE || oldest < historyFrom))
+      const oldest = rows.reduce((earliest, row) => (row.date < earliest ? row.date : earliest), rows[0]?.date ?? to)
+      // a short page is the end of the list, and so is a page that reaches past the window; a 204 or
+      // an empty body means Garmin has none
+      readToTheEnd = raw === null || raw.length < ACTIVITY_PAGE || oldest < historyFrom
     }
     const seen = new Set<string>()
     for (const row of listed) {
-      if (row.date < historyFrom) continue
+      if (row.date < historyFrom || row.date > to) continue
       checkCancelled()
       seen.add(row.activityId)
-      // only a strength session has sets worth asking for, and an activity Garmin has dropped since the
-      // list was read answers 404: it keeps no sets, and the run goes on
-      const sets = row.type.includes('strength') ? await askOrNothing(() => client.exerciseSets(row.activityId), parseExerciseSets) : null
+      // only a strength session has sets worth asking for
+      const sets = row.type.includes('strength') ? await readSets(client, row.activityId, checkCancelled) : null
       const values = {
         date: row.date,
         type: row.type,
@@ -433,7 +471,7 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
       const held = await db
         .select({ activityId: garminActivities.activityId })
         .from(garminActivities)
-        .where(and(eq(garminActivities.userId, userId), gte(garminActivities.date, historyFrom), lte(garminActivities.date, today)))
+        .where(and(eq(garminActivities.userId, userId), gte(garminActivities.date, historyFrom), lte(garminActivities.date, to)))
       const dropped = held.filter((row) => !seen.has(row.activityId)).map((row) => row.activityId)
       if (dropped.length) {
         await db.delete(garminActivities).where(and(eq(garminActivities.userId, userId), inArray(garminActivities.activityId, dropped)))
@@ -460,8 +498,10 @@ async function runSync(db: Db, userId: string, deps: { client?: GarminClient; no
  * by itself and its failure is already on the link, so nothing here is thrown.
  */
 export async function syncIfStale(db: Db, userId: string): Promise<void> {
-  const [link] = await db.select({ lastSyncAt: garminLinks.lastSyncAt }).from(garminLinks).where(eq(garminLinks.userId, userId))
+  const [link] = await db.select({ lastSyncAt: garminLinks.lastSyncAt, needsReauth: garminLinks.needsReauth }).from(garminLinks).where(eq(garminLinks.userId, userId))
   if (!link) return
+  // a session Garmin refused waits for the person to sign in again: no page retries it
+  if (link.needsReauth) return
   if (link.lastSyncAt && Date.now() - link.lastSyncAt.getTime() < STALE_MS) return
   // after a failed try, wait before the next one, so pages do not stall while Garmin is down
   const tried = lastAttempt.get(userId)
