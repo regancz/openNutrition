@@ -10,7 +10,7 @@ import { apiTokens, bodyWeights, checkIns, dayNotes, diaryEntries, pairCodes } f
 import { HttpError, notFound } from '@/server/http'
 import { newToken, sha256, type User } from '@/server/session'
 import { history, listMeasurements } from '../analytics/service'
-import { training } from './opengym'
+import { trainingView } from './training'
 import { liftTrends, proteinFeedings } from '@/lib/training'
 import { DRINKS_SLOT } from '../diary/service'
 import { DEVICE_SCOPE, isDeviceCode } from '../account/deviceCode'
@@ -236,8 +236,8 @@ export async function coachView(db: Db, user: User, from: string, to: string) {
   const meals = new Map(user.settings.mealSlots.map((m) => [m.id, m.name]))
   const notes = new Map((await db.select().from(dayNotes).where(and(eq(dayNotes.userId, user.id), gte(dayNotes.date, from), lte(dayNotes.date, to)))).map((n) => [n.date, n.text]))
   const recentCheckIns = await db.select().from(checkIns).where(eq(checkIns.userId, user.id)).orderBy(desc(checkIns.date)).limit(8)
-  // openGym, when linked: what was trained each day and whether the lifts hold up (no exercise details)
-  const og = await training(db, user.id, new Date(Date.parse(to + 'T12:00:00Z') - 34 * 86_400_000).toISOString().slice(0, 10), to)
+  // training, when linked (Garmin first): what was trained each day and whether the lifts hold up (no exercise details)
+  const view = await trainingView(db, user.id, new Date(Date.parse(to + 'T12:00:00Z') - 34 * 86_400_000).toISOString().slice(0, 10), to)
   return {
     schema: 'opennutrition.coach.v1',
     name: user.displayName.split(' ')[0],
@@ -254,9 +254,9 @@ export async function coachView(db: Db, user: User, from: string, to: string) {
       foods: entries
         .filter((e) => e.date === d.date)
         .map((e) => ({ meal: meals.get(e.meal) ?? (e.meal === 'drinks' ? 'Drinks' : e.meal), name: e.name, energy: e.nutrients.energy ?? null, protein: e.nutrients.protein ?? null })),
-      training: og.workouts.filter((w) => w.d === d.date && w.d >= from).map((w) => ({ name: w.name, minutes: w.minutes, sets: w.sets, volumeKg: w.volumeKg ?? null })),
+      training: view.workouts.filter((w) => w.d === d.date && w.d >= from).map((w) => ({ name: w.name, minutes: w.minutes, sets: w.sets, volumeKg: w.volumeKg ?? null })),
     })),
-    lifts: og.linked ? liftTrends(og.workouts, to).map(({ key, name, before, now, pct }) => ({ key, name, before, now, pct })) : [],
+    lifts: view.linked ? liftTrends(view.workouts, to).map(({ key, name, before, now, pct }) => ({ key, name, before, now, pct })) : [],
     weights: h.bodyWeights.map((w) => ({ date: w.date, kg: w.weightKg })),
     measurements: (await listMeasurements(db, user.id, from, to)).map(({ id: _i, ...m }) => m),
     checkIns: recentCheckIns.map((c) => ({ date: c.date, tdee: c.tdee, status: c.status, energy: c.applied?.energy ?? null })),

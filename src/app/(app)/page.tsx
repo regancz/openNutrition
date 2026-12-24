@@ -32,6 +32,7 @@ import { ringColor, ringSpecs, userRings, type RingMetric, type RingValues } fro
 import type { Day, Entry, Food, StackItem, Targets, Totals } from '@/lib/client/types'
 import type { MessageKey } from '@/i18n'
 import type { NutrientCode } from '@/lib/nutrients/registry'
+import type { TrainingView } from '@/modules/integration/training'
 import { syncDayToHealth } from '@/lib/client/appleHealth'
 import { proteinFeedings, sessionKcal, usualStartMinutes } from '@/lib/training'
 import { todayHidden, todayVisible, type TodayCard } from '@/lib/todayLayout'
@@ -1018,12 +1019,6 @@ function WaterCard({ day, goal, date }: { day?: Day; goal?: number; date: string
   )
 }
 
-interface Training {
-  linked: boolean
-  workouts: { d: string; name: string; minutes: number | null; sets: number; prs: number; volumeKg?: number; endMs?: number }[]
-  plan: Record<string, string>
-}
-
 /** Three foods you often eat that fit what is left of today, one tap each. */
 function WhatFits({ totals, targets, date }: { totals: Totals; targets: Targets; date: string }) {
   const { t, fmt, user } = useApp()
@@ -1140,10 +1135,10 @@ function WeekPill({ today }: { today: string }) {
   )
 }
 
-/** What openGym says about this day: the workout done, the one planned, or a rest day. */
+/** What training says about this day: the workout done, the one planned, or a rest day. */
 function TrainingChip({ date, weightKg }: { date: string; weightKg: number | null }) {
   const { t, fmt } = useApp()
-  const r = useApi<Training>(`/api/v1/integration/opengym/training?from=${addDays(date, -28)}&to=${date}`)
+  const r = useApi<TrainingView>(`/api/v1/integration/training?from=${addDays(date, -28)}&to=${date}`)
   if (!r.data?.linked) return null
   const done = r.data.workouts.filter((w) => w.d === date)
   const planned = r.data.plan[date]
@@ -1180,7 +1175,7 @@ function TrainingChip({ date, weightKg }: { date: string; weightKg: number | nul
  */
 function ProteinMeals({ day, weightKg, target, date }: { day: Day; weightKg: number | null; target?: number; date: string }) {
   const { t, fmt, user } = useApp()
-  const r = useApi<Training>(`/api/v1/integration/opengym/training?from=${addDays(date, -28)}&to=${date}`)
+  const r = useApi<TrainingView>(`/api/v1/integration/training?from=${addDays(date, -28)}&to=${date}`)
   const meals = day.meals.filter((m) => m.entries.length)
   if (!meals.length || (!weightKg && !target)) return null
   const f = proteinFeedings(day.meals.map((m) => m.subtotal.totals.protein ?? 0), weightKg, target, user.settings.mealSlots.length)
@@ -1200,7 +1195,7 @@ function ProteinMeals({ day, weightKg, target, date }: { day: Day; weightKg: num
 }
 
 /** The usual start time (lib/training) as a local clock time. */
-function usualStart(workouts: Training['workouts'], fmt: { time: (d: Date) => string }): string | null {
+function usualStart(workouts: TrainingView['workouts'], fmt: { time: (d: Date) => string }): string | null {
   const m = usualStartMinutes(workouts)
   return m === null ? null : fmt.time(new Date(2000, 0, 1, Math.floor(m / 60), m % 60))
 }

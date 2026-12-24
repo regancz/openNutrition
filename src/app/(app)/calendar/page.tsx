@@ -15,6 +15,7 @@ import { addDays, localISO } from '@/lib/client/format'
 import { useSwipeNav } from '@/lib/client/useSwipeNav'
 import type { MessageKey } from '@/i18n'
 import { intlLocale } from '@/i18n/locales'
+import type { TrainingView } from '@/modules/integration/training'
 
 type View = 'week' | 'month' | 'year'
 type RingDay = RingValues & { date: string; logged: boolean; partial: string[] }
@@ -45,7 +46,7 @@ export default function CalendarPage() {
   const selected = params.get('sel')
   const [from, to] = range(view, anchor)
   const data = useApi<{ days: RingDay[] }>(`/api/v1/analytics/rings?from=${from}&to=${to}`)
-  const training = useApi<{ linked: boolean; workouts: { d: string; name: string; minutes: number | null }[] }>(`/api/v1/integration/opengym/training?from=${from}&to=${to}`)
+  const training = useApi<TrainingView>(`/api/v1/integration/training?from=${from}&to=${to}`)
   const trained = new Map((training.data?.workouts ?? []).map((w) => [w.d, w]))
   const conf = userRings(user)
   const ringsFor = (d: RingDay | undefined) => ringSpecs(conf, d)
