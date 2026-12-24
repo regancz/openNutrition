@@ -21,7 +21,11 @@ export const LIFTS: Record<string, string> = {
 }
 
 export interface LiftBest {
-  /** openGym exercise id */
+  /**
+   * What the lift is tracked under: its key in LIFTS when either source recognises it, otherwise
+   * `'name:' + name.toLowerCase()`. openGym's own sync still stores its exercise id here; the merged
+   * training view (modules/integration/training.ts) unifies both sources on the way out.
+   */
   id: string
   /** a key of LIFTS, or null for the person's own exercise (then `name` is theirs) */
   key: string | null

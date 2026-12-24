@@ -53,7 +53,6 @@ export const ROUTES: [string, () => Promise<unknown>][] = [
   ["/api/v1/integration/opengym/discover", () => import("../src/app/api/v1/integration/opengym/discover/route")],
   ["/api/v1/integration/opengym", () => import("../src/app/api/v1/integration/opengym/route")],
   ["/api/v1/integration/opengym/sync", () => import("../src/app/api/v1/integration/opengym/sync/route")],
-  ["/api/v1/integration/opengym/training", () => import("../src/app/api/v1/integration/opengym/training/route")],
   ["/api/v1/integration/pair/redeem", () => import("../src/app/api/v1/integration/pair/redeem/route")],
   ["/api/v1/integration/pair", () => import("../src/app/api/v1/integration/pair/route")],
   ["/api/v1/integration/summary", () => import("../src/app/api/v1/integration/summary/route")],

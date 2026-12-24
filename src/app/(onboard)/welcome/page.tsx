@@ -18,6 +18,7 @@ import { addDays, goBack, localISO } from '@/lib/client/format'
 import type { Supplement, User } from '@/lib/client/types'
 import { PACE_PCT_PER_WEEK, paceKgPerWeek, suggestTargets, type Everyday, type Goal, type Pace, type Sex } from '@/lib/targets'
 import type { MessageKey } from '@/i18n'
+import type { TrainingView } from '@/modules/integration/training'
 
 type Step = 'intro' | 'goal' | 'pace' | 'body' | 'activity' | 'result' | 'meals' | 'supps' | 'done'
 const FULL: Step[] = ['intro', 'goal', 'pace', 'body', 'activity', 'result', 'meals', 'supps', 'done']
@@ -78,15 +79,15 @@ export default function WelcomePage() {
   const restingOk = resting === null || (resting >= 600 && resting <= 5000)
   const [everyday, setEveryday] = useState<Everyday | null>(p?.everyday ?? null)
   const [trainingIn, setTrainingDays] = useState<number | null>(p?.trainingDays ?? null)
-  // with openGym linked: the latest weigh-in and the training days of the last four weeks
+  // with a training account linked: the latest weigh-in and the training days of the last four weeks
   const today0 = localISO()
   const since = addDays(today0, -28)
-  const og = useApi<{ linked: boolean; workouts: { d: string }[] }>(`/api/v1/integration/opengym/training?from=${since}&to=${today0}`)
+  const view = useApi<TrainingView>(`/api/v1/integration/training?from=${since}&to=${today0}`)
   const lastW = useApi<{ items: { weightKg: number }[] }>(`/api/v1/body-weights?from=${addDays(today0, -60)}&to=${today0}`)
-  const ogDays = og.data?.linked && og.data.workouts.length ? Math.min(7, Math.round(new Set(og.data.workouts.map((w) => w.d)).size / 4)) : null
+  const viewDays = view.data?.linked && view.data.workouts.length ? Math.min(7, Math.round(new Set(view.data.workouts.map((w) => w.d)).size / 4)) : null
   const lastKg = lastW.data?.items.at(-1)?.weightKg ?? null
   const weight = weightIn !== undefined ? weightIn : (lastKg ? Math.round((imperial ? lastKg * 2.2046226218 : lastKg) * 10) / 10 : null)
-  const trainingDays = trainingIn ?? ogDays ?? 3
+  const trainingDays = trainingIn ?? viewDays ?? 3
   const [edits, setEdits] = useState<Record<string, number | null>>({})
   const [editing, setEditing] = useState(false)
   const [meals, setMeals] = useState<string[]>(() => {
@@ -333,7 +334,7 @@ export default function WelcomePage() {
             ))}
             <div className="wz-card stagger" style={{ '--i': 3 } as React.CSSProperties}>
               <div className="font-semibold mb-1">{t('welcome.training.q')}</div>
-              <div className="small muted mb-3">{t('welcome.training.sub', { n: trainingDays })}{trainingIn === null && ogDays !== null ? ` · ${t('welcome.fromOpenGym')}` : ''}</div>
+              <div className="small muted mb-3">{t('welcome.training.sub', { n: trainingDays })}{trainingIn === null && viewDays !== null ? ` · ${t('welcome.fromOpenGym')}` : ''}</div>
               <div className="wz-days" role="radiogroup" aria-label={t('welcome.training.q')}>
                 {[0, 1, 2, 3, 4, 5, 6, 7].map((n) => (
                   <button key={n} role="radio" aria-checked={trainingDays === n} className={trainingDays === n ? 'on' : ''} onClick={() => setTrainingDays(n)}>
