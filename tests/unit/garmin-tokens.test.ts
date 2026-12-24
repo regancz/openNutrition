@@ -12,6 +12,11 @@ const basic = (clientId: string) => 'Basic ' + Buffer.from(clientId + ':', 'utf8
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
 
+const b64 = (o: object) => Buffer.from(JSON.stringify(o), 'utf8').toString('base64url')
+const jwt = (header: object, payload: object, signature = 'c2lnbmF0dXJl') => `${b64(header)}.${b64(payload)}.${signature}`
+/** A signed-looking access token that expires at `exp` seconds after the epoch. */
+const accessToken = (exp: number) => jwt({ alg: 'HS256', typ: 'JWT' }, { exp })
+
 /** A fetch that answers the n-th call the way `answer` says; it can also throw, like a dead network. */
 function fakeFetch(answer: (n: number) => Response) {
   let n = 0
@@ -52,6 +57,12 @@ describe('extractTicket', () => {
     expect(extractTicket(longest)).toBe(longest)
   })
 
+  it('takes a bare ticket that came with whitespace around it, as the address form does', () => {
+    expect(extractTicket('  ST-abc.def~1  ')).toBe('ST-abc.def~1')
+    expect(extractTicket('\n\tST-abc\n')).toBe('ST-abc')
+    expect(extractTicket('  https://sso.garmin.com/sso/embed?ticket=ST-abc  ')).toBe('ST-abc')
+  })
+
   it('refuses a ticket that did not come from Garmin', async () => {
     const e = await refusal(() => extractTicket('https://evil.example/?ticket=ST-abc'))
     expect(e).toMatchObject({ status: 400, code: 'garmin_bad_ticket' })
@@ -63,9 +74,10 @@ describe('extractTicket', () => {
     }
   })
 
-  it('refuses a ticket of 2049 characters', async () => {
+  it('refuses a ticket of 2049 characters, padded or not', async () => {
     const tooLong = 'ST-' + 'a'.repeat(2046)
     expect(await refusal(() => extractTicket(tooLong))).toMatchObject({ status: 400, code: 'garmin_bad_ticket' })
+    expect(await refusal(() => extractTicket('  ' + tooLong + '  '))).toMatchObject({ status: 400, code: 'garmin_bad_ticket' })
     expect(await refusal(() => extractTicket('https://sso.garmin.com/sso/embed?ticket=' + tooLong))).toMatchObject({ status: 400, code: 'garmin_bad_ticket' })
   })
 })
@@ -102,7 +114,16 @@ describe('exchangeTicket', () => {
     expect(session.diClientId).toBe(GARMIN_DI_CLIENT_IDS[1])
   })
 
-  it.each([401, 403])('refuses a ticket no client id accepts (%i), without repeating the ticket', async (status) => {
+  it('moves on to the next client id when one answers 400, which is how invalid_grant comes back', async () => {
+    const f = fakeFetch((n) => (n === 0 ? json({ error: 'invalid_grant' }, 400) : json({ access_token: 'di-access', refresh_token: 'di-refresh', expires_in: 60 })))
+    const { session } = await exchangeTicket({ region: 'intl', ticket: TICKET, fetchImpl: f })
+
+    expect(f).toHaveBeenCalledTimes(2)
+    expect(new Headers(f.mock.calls[1][1]?.headers).get('authorization')).toBe(basic(GARMIN_DI_CLIENT_IDS[1]))
+    expect(session.diClientId).toBe(GARMIN_DI_CLIENT_IDS[1])
+  })
+
+  it.each([400, 401, 403])('refuses a ticket no client id accepts (%i), without repeating the ticket', async (status) => {
     const f = fakeFetch(() => json({ error: 'invalid_grant' }, status))
     const e = await refusal(() => exchangeTicket({ region: 'intl', ticket: TICKET, fetchImpl: f }))
 
@@ -136,6 +157,46 @@ describe('exchangeTicket', () => {
     expect(e).toMatchObject({ status: 502, code: 'garmin_token_unavailable' })
     expect(f).toHaveBeenCalledTimes(1)
   })
+
+  it.each([
+    ['no expires_in at all', undefined],
+    ['an expires_in that is not a number', '3600'],
+    ['an expires_in that is null', null],
+  ])('takes the expiry out of the token when the answer carries %s', async (_why, expiresIn) => {
+    const token = accessToken(1_800_000_000)
+    const f = fakeFetch(() => json({ access_token: token, refresh_token: 'di-refresh', expires_in: expiresIn }))
+    const { session, expiresAt } = await exchangeTicket({ region: 'intl', ticket: TICKET, fetchImpl: f })
+
+    expect(session.diToken).toBe(token)
+    expect(expiresAt).toEqual(new Date(1_800_000_000 * 1000))
+  })
+
+  it('refuses a pair that carries no expiry anywhere', async () => {
+    const f = fakeFetch(() => json({ access_token: 'di-access', refresh_token: 'di-refresh' }))
+    const e = await refusal(() => exchangeTicket({ region: 'intl', ticket: TICKET, fetchImpl: f }))
+
+    expect(e).toMatchObject({ status: 502, code: 'garmin_token_unavailable' })
+    expect(f).toHaveBeenCalledTimes(1)
+  })
+
+  it('never hands back a date that is not a date', async () => {
+    const absurd = [1e300, Number.MAX_VALUE, Number.MAX_SAFE_INTEGER]
+
+    // an expires_in past the end of the calendar is not an expiry: the token's own exp is used instead
+    for (const expiresIn of absurd) {
+      const f = fakeFetch(() => json({ access_token: accessToken(1_800_000_000), refresh_token: 'di-refresh', expires_in: expiresIn }))
+      const { expiresAt } = await exchangeTicket({ region: 'intl', ticket: TICKET, fetchImpl: f })
+      expect(expiresAt, String(expiresIn)).toEqual(new Date(1_800_000_000 * 1000))
+      expect(Number.isNaN(expiresAt.getTime())).toBe(false)
+    }
+
+    // and with nothing to fall back on, the pair is refused rather than kept with an invalid date
+    for (const expiresIn of absurd) {
+      const f = fakeFetch(() => json({ access_token: 'di-access', refresh_token: 'di-refresh', expires_in: expiresIn }))
+      const e = await refusal(() => exchangeTicket({ region: 'intl', ticket: TICKET, fetchImpl: f }))
+      expect(e, String(expiresIn)).toMatchObject({ status: 502, code: 'garmin_token_unavailable' })
+    }
+  })
 })
 
 describe('refreshSession', () => {
@@ -160,8 +221,8 @@ describe('refreshSession', () => {
     expect(expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + 7200_000)
   })
 
-  it('refuses a session Garmin no longer accepts, without repeating the token', async () => {
-    const f = fakeFetch(() => json({ error: 'invalid_grant' }, 401))
+  it.each([400, 401, 403])('refuses a session Garmin no longer accepts (%i), without repeating the token', async (status) => {
+    const f = fakeFetch(() => json({ error: 'invalid_grant' }, status))
     const e = await refusal(() => refreshSession({ region: 'intl', session: stored, fetchImpl: f }))
 
     expect(e).toMatchObject({ status: 401, code: 'garmin_session_rejected' })
@@ -179,9 +240,6 @@ describe('refreshSession', () => {
 })
 
 describe('tokenExpiry', () => {
-  const b64 = (o: object) => Buffer.from(JSON.stringify(o), 'utf8').toString('base64url')
-  const jwt = (header: object, payload: object, signature = 'c2lnbmF0dXJl') => `${b64(header)}.${b64(payload)}.${signature}`
-
   it('reads exp out of the payload without checking the signature', () => {
     expect(tokenExpiry(jwt({ alg: 'HS256', typ: 'JWT' }, { exp: 1_800_000_000 }))).toEqual(new Date(1_800_000_000 * 1000))
     expect(tokenExpiry(jwt({ alg: 'RS256' }, { exp: 1_700_000_000, sub: 'someone' }, 'bm90LWEtc2lnbmF0dXJl'))).toEqual(new Date(1_700_000_000 * 1000))
@@ -194,5 +252,9 @@ describe('tokenExpiry', () => {
   it('has no expiry for a token it cannot read, or one that carries no exp', () => {
     const unreadable = ['', 'not-a-jwt', 'a.b', 'a.b.c.d', `${b64({ alg: 'HS256' })}.${Buffer.from('not json', 'utf8').toString('base64url')}.c2ln`, jwt({ alg: 'HS256' }, { sub: 'someone' })]
     for (const token of unreadable) expect(tokenExpiry(token), token).toBeNull()
+  })
+
+  it('has no expiry for an exp that is no real date', () => {
+    for (const exp of [1e300, Number.MAX_VALUE, 1e20]) expect(tokenExpiry(jwt({ alg: 'HS256' }, { exp })), String(exp)).toBeNull()
   })
 })

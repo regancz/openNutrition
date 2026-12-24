@@ -31,12 +31,15 @@ export interface GarminClient {
   stress(date: string): Promise<unknown>
   trainingStatus(date: string): Promise<unknown>
   activities(start: number, limit: number): Promise<unknown>
-  exerciseSets(activityId: number): Promise<unknown>
+  /** The id is Garmin's own string id, the one `garmin_activities.activity_id` keeps. */
+  exerciseSets(activityId: string): Promise<unknown>
 }
 
 const MIN_INTERVAL_MS = 1_500
 const RETRY_AFTER_DEFAULT_MS = 2_000
 const RETRY_AFTER_MAX_MS = 30_000
+/** A stalled answer must not hold the per-user queue for undici's own default: give up after twenty seconds. */
+const REQUEST_TIMEOUT_MS = 20_000
 
 /** What the phone app sends, so that Garmin answers the way it answers the app. */
 const NATIVE_HEADERS = {
@@ -54,12 +57,22 @@ const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const segment = (value: string | number) => encodeURIComponent(String(value))
 const query = (...pairs: [string, string | number][]) => new URLSearchParams(pairs.map(([k, v]) => [k, String(v)])).toString()
 
-/** How long Garmin asked us to wait: its own seconds, at most half a minute, two seconds when it did not say. */
+/**
+ * An answer we will not read: cancel its body, so undici hands the connection back to the pool
+ * instead of keeping it out until the response is garbage collected.
+ */
+const discard = (res: Response) => void res.body?.cancel().catch(() => {})
+
+/**
+ * How long Garmin asked us to wait: its own seconds (delta-seconds) or an HTTP date, at most half a
+ * minute; two seconds when it said nothing, said something unreadable, or named a moment already gone.
+ */
 function retryAfterMs(res: Response): number {
   const asked = res.headers.get('retry-after')
   if (!asked) return RETRY_AFTER_DEFAULT_MS
   const seconds = Number(asked)
-  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1000, RETRY_AFTER_MAX_MS) : RETRY_AFTER_DEFAULT_MS
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(asked) - Date.now()
+  return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, RETRY_AFTER_MAX_MS) : RETRY_AFTER_DEFAULT_MS
 }
 
 export function createGarminClient(o: GarminClientOptions): GarminClient {
@@ -91,6 +104,7 @@ export function createGarminClient(o: GarminClientOptions): GarminClient {
       return await fetchImpl(`${base}${path}`, {
         method: 'GET',
         headers: { ...NATIVE_HEADERS, Accept: 'application/json', Authorization: `Bearer ${session.diToken}` },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       })
     } catch {
       throw new HttpError(502, 'garmin_unreachable', 'Garmin did not answer')
@@ -99,7 +113,13 @@ export function createGarminClient(o: GarminClientOptions): GarminClient {
 
   /** The parsed body, or null when Garmin sent none: a 204, or a 200 that carries nothing. */
   async function read(res: Response): Promise<unknown> {
-    const body = await res.text()
+    let body: string
+    try {
+      body = await res.text()
+    } catch {
+      // the answer arrived and then the connection died: as unreachable as one that never came
+      throw new HttpError(502, 'garmin_unreachable', 'Garmin did not answer')
+    }
     if (!body) return null
     try {
       return JSON.parse(body) as unknown
@@ -115,21 +135,29 @@ export function createGarminClient(o: GarminClientOptions): GarminClient {
     for (;;) {
       const res = await send(path)
       if (res.status === 401) {
+        discard(res)
         if (refreshed) throw new HttpError(401, 'garmin_session_rejected', 'Garmin no longer accepts this session')
         refreshed = true
         const fresh = await refresh()
-        session = fresh.session
         await onSession(fresh.session, fresh.expiresAt)
+        session = fresh.session // only once it is kept: a hand-off that failed leaves the old token in place
         continue
       }
-      if (res.status === 403) throw new HttpError(403, 'garmin_forbidden', 'Garmin refused that request')
+      if (res.status === 403) {
+        discard(res)
+        throw new HttpError(403, 'garmin_forbidden', 'Garmin refused that request')
+      }
       if (res.status === 429) {
+        discard(res)
         if (retried) throw new HttpError(429, 'garmin_rate_limited', 'Garmin is asking for a slower pace than this')
         retried = true
         await delay(retryAfterMs(res))
         continue
       }
-      if (!res.ok) throw new HttpError(502, 'garmin_unreachable', 'Garmin did not answer that request', { status: res.status })
+      if (!res.ok) {
+        discard(res)
+        throw new HttpError(502, 'garmin_unreachable', 'Garmin did not answer that request', { status: res.status })
+      }
       return read(res)
     }
   }

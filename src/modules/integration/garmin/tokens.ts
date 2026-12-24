@@ -41,6 +41,13 @@ const SSO_HOSTS = new Set(Object.values(GARMIN_HOSTS).map((h) => new URL(h.sso).
 
 const badTicket = () => new HttpError(400, 'garmin_bad_ticket', 'That is not a Garmin sign-in ticket')
 const unavailable = () => new HttpError(502, 'garmin_token_unavailable', 'Garmin handed out no token')
+const rejected = () => new HttpError(401, 'garmin_session_rejected', 'Garmin no longer accepts this session')
+
+/** A moment a caller can hand on: null when the milliseconds are not a real date. */
+function moment(ms: number): Date | null {
+  const at = new Date(ms)
+  return Number.isNaN(at.getTime()) ? null : at
+}
 
 /** Where the user signs in: Garmin's own page, in the embed widget its phone apps use. */
 export function signInUrl(region: GarminRegion): string {
@@ -53,14 +60,15 @@ export function signInUrl(region: GarminRegion): string {
  * The ticket the user pasted: the ticket itself, or the address Garmin sent the browser back to.
  * That address has to be one of Garmin's own sign-in hosts (intl or cn, this takes no region) over
  * https, since a ticket is a bearer secret and anything else is somebody else's page asking us to
- * spend it.
+ * spend it. Surrounding whitespace is not part of what the user meant to paste, so it is dropped
+ * before anything is decided.
  */
 export function extractTicket(input: string): string {
-  let ticket = input
-  if (!input.startsWith('ST-')) {
+  let ticket = input.trim()
+  if (!ticket.startsWith('ST-')) {
     let url: URL
     try {
-      url = new URL(input)
+      url = new URL(ticket)
     } catch {
       throw badTicket()
     }
@@ -89,7 +97,11 @@ async function ask(region: GarminRegion, diClientId: string, form: URLSearchPara
   }
 }
 
-/** The pair and its expiry out of a 2xx answer; anything else in there is no token at all. */
+/**
+ * The pair and its expiry out of a 2xx answer; anything else in there is no token at all. `expires_in`
+ * is only seconds: when it is missing, or names no real date, the token's own `exp` is the expiry,
+ * and a pair with no expiry anywhere is refused rather than kept.
+ */
 async function readTokens(res: Response, diClientId: string): Promise<{ session: GarminSession; expiresAt: Date }> {
   let data: unknown
   try {
@@ -100,16 +112,19 @@ async function readTokens(res: Response, diClientId: string): Promise<{ session:
   const answer = data as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null
   const diToken = answer?.access_token
   const diRefreshToken = answer?.refresh_token
+  if (typeof diToken !== 'string' || typeof diRefreshToken !== 'string') throw unavailable()
   const expiresIn = answer?.expires_in
-  if (typeof diToken !== 'string' || typeof diRefreshToken !== 'string' || typeof expiresIn !== 'number' || !Number.isFinite(expiresIn)) throw unavailable()
-  return { session: { diToken, diRefreshToken, diClientId }, expiresAt: new Date(Date.now() + expiresIn * 1000) }
+  const fromSeconds = typeof expiresIn === 'number' && Number.isFinite(expiresIn) ? moment(Date.now() + expiresIn * 1000) : null
+  const expiresAt = fromSeconds ?? tokenExpiry(diToken)
+  if (!expiresAt) throw unavailable()
+  return { session: { diToken, diRefreshToken, diClientId }, expiresAt }
 }
 
 /**
  * The ticket for a token pair. Garmin issues a ticket to one of its client ids and does not say
- * which, so each id is tried once, in order, until one answers. A refusal (401/403) moves on to the
- * next id; an endpoint that is down (5xx) or silent ends the call, because trying again would only
- * hammer it.
+ * which, so each id is tried once, in order, until one answers. A refusal (400/401/403: RFC 6749
+ * answers `invalid_grant` with 400) moves on to the next id; an endpoint that is down (5xx) or silent
+ * ends the call, because trying again would only hammer it.
  */
 export async function exchangeTicket(o: { region: GarminRegion; ticket: string; fetchImpl?: typeof fetch }): Promise<{ session: GarminSession; expiresAt: Date }> {
   const { grantType, serviceUrl } = GARMIN_HOSTS[o.region]
@@ -117,17 +132,20 @@ export async function exchangeTicket(o: { region: GarminRegion; ticket: string; 
   for (const diClientId of GARMIN_DI_CLIENT_IDS) {
     const res = await ask(o.region, diClientId, new URLSearchParams({ grant_type: grantType, service_ticket: o.ticket, service_url: serviceUrl }), fetchImpl)
     if (res.ok) return readTokens(res, diClientId) // the first 2xx is the answer, whatever it carries
-    if (res.status !== 401 && res.status !== 403) throw unavailable()
+    if (res.status !== 400 && res.status !== 401 && res.status !== 403) throw unavailable()
   }
   throw new HttpError(401, 'garmin_ticket_rejected', 'Garmin did not accept that sign-in ticket')
 }
 
-/** A fresh pair for a session that is about to expire. One request: a refusal means the user signs in again. */
+/**
+ * A fresh pair for a session that is about to expire. One request: a refusal means the user signs in
+ * again, and a 400 is a refusal (a revoked refresh token comes back as `invalid_grant`).
+ */
 export async function refreshSession(o: { region: GarminRegion; session: GarminSession; fetchImpl?: typeof fetch }): Promise<{ session: GarminSession; expiresAt: Date }> {
   const { diClientId, diRefreshToken } = o.session
   const form = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: diRefreshToken, client_id: diClientId })
   const res = await ask(o.region, diClientId, form, o.fetchImpl ?? fetch)
-  if (res.status === 401 || res.status === 403) throw new HttpError(401, 'garmin_session_rejected', 'Garmin no longer accepts this session')
+  if (res.status === 400 || res.status === 401 || res.status === 403) throw rejected()
   if (!res.ok) throw unavailable()
   return readTokens(res, diClientId)
 }
@@ -135,7 +153,7 @@ export async function refreshSession(o: { region: GarminRegion; session: GarminS
 /**
  * When a token expires, read out of its JWT payload. The signature is not checked: this only tells
  * the caller when to refresh, it never decides whether the token is to be trusted. An unsigned or
- * unreadable token has no expiry.
+ * unreadable token has no expiry, and neither does one whose `exp` is no real date.
  */
 export function tokenExpiry(jwt: string): Date | null {
   const parts = jwt.split('.')
@@ -146,7 +164,7 @@ export function tokenExpiry(jwt: string): Date | null {
     const head = JSON.parse(Buffer.from(header, 'base64url').toString('utf8')) as { alg?: unknown } | null
     if (typeof head?.alg !== 'string' || head.alg.toLowerCase() === 'none') return null
     const body = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { exp?: unknown } | null
-    return typeof body?.exp === 'number' && Number.isFinite(body.exp) ? new Date(body.exp * 1000) : null
+    return typeof body?.exp === 'number' && Number.isFinite(body.exp) ? moment(body.exp * 1000) : null
   } catch {
     return null
   }
