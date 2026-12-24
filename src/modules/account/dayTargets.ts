@@ -1,11 +1,11 @@
 // Server side of training-day targets: one resolver per request that knows which days are training
-// days (weekdays, or the linked training app's done workouts and openGym's plan, then any day
-// swapped by hand) and adjusts that day's targets.
-import { eq } from 'drizzle-orm'
+// days (weekdays, or the linked training app's done workouts and the plan, then any day swapped by
+// hand) and adjusts that day's targets.
+import { and, eq, gte } from 'drizzle-orm'
 import { z } from 'zod'
 import type { Db } from '@/db'
 import { garminActivities, garminLinks, opengymLinks, users, type MacroTargets } from '@/db/schema'
-import { adjustForDay, isTrainingDay, setDaySwap, swappedDay, trainingPerWeek, type DayTargetsConf } from '@/lib/dayTargets'
+import { adjustForDay, isTrainingDay, PLAN_DAYS, setDaySwap, swappedDay, trainingPerWeek, type DayTargetsConf } from '@/lib/dayTargets'
 import { HttpError } from '@/server/http'
 import type { User } from '@/server/session'
 
@@ -13,18 +13,41 @@ export type DayResolver = (t: MacroTargets | null, date: string) => { targets: M
 
 type TrainingDays = { done: Set<string>; plan: Record<string, string> } | null
 
+const DAY_MS = 86_400_000
+/** How far back the days trained are read: the history a sync keeps. */
+const HISTORY_DAYS = 400
+
+/**
+ * The coming PLAN_DAYS days as the fixed weekdays say, the way a schedule without openGym answers:
+ * openGym's plan is the only plan there is, so with Garmin alone the weekdays stand in for it.
+ */
+function weekdayPlan(conf: DayTargetsConf, today: string): Record<string, string> {
+  const plan: Record<string, string> = {}
+  for (let i = 0; i < PLAN_DAYS; i++) {
+    const day = new Date(Date.parse(today + 'T12:00:00Z') + i * DAY_MS)
+    plan[day.toISOString().slice(0, 10)] = conf.weekdays.includes(day.getUTCDay()) ? 'training' : 'rest'
+  }
+  return plan
+}
+
 /**
  * The days trained and the plan, when the training days follow the linked training app. Garmin's
  * activities are the days trained while a Garmin account is linked (openGym's own workouts are then
- * left out); the plan is always openGym's.
+ * left out); the plan is openGym's, or the fixed weekdays when there is no openGym account.
  */
 async function trainingDays(db: Db, userId: string, conf: DayTargetsConf): Promise<TrainingDays> {
   if (conf.source !== 'opengym') return null
+  const today = new Date().toISOString().slice(0, 10)
   const [og] = await db.select({ workouts: opengymLinks.workouts, plan: opengymLinks.plan }).from(opengymLinks).where(eq(opengymLinks.userId, userId))
   const [garmin] = await db.select({ userId: garminLinks.userId }).from(garminLinks).where(eq(garminLinks.userId, userId))
   if (!garmin) return og ? { done: new Set(og.workouts.map((w) => w.d)), plan: og.plan } : null
-  const days = await db.select({ date: garminActivities.date }).from(garminActivities).where(eq(garminActivities.userId, userId))
-  return { done: new Set(days.map((d) => d.date)), plan: og?.plan ?? {} }
+  // distinct dates of the history a sync keeps, not every activity row: this runs on each request
+  const since = new Date(Date.parse(today + 'T12:00:00Z') - HISTORY_DAYS * DAY_MS).toISOString().slice(0, 10)
+  const days = await db
+    .selectDistinct({ date: garminActivities.date })
+    .from(garminActivities)
+    .where(and(eq(garminActivities.userId, userId), gte(garminActivities.date, since)))
+  return { done: new Set(days.map((d) => d.date)), plan: og ? og.plan : weekdayPlan(conf, today) }
 }
 
 export async function dayTargetsResolver(db: Db, user: User): Promise<DayResolver> {

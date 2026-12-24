@@ -6,13 +6,25 @@ import type { Db } from '@/db'
 import { garminActivities, garminLinks, opengymLinks, users, type OpenGymWorkout } from '@/db/schema'
 import { liftTrends } from '@/lib/training'
 import { training } from '@/modules/integration/opengym'
-import { trainingView } from '@/modules/integration/training'
+import { trainingView, type TrainingView } from '@/modules/integration/training'
 import { dayTargetsResolver } from '@/modules/account/dayTargets'
+import { ApiError, type ApiState } from '@/lib/client/api'
+import { trainingLabel, trainingOf } from '@/lib/client/training'
 import { freshDb } from '../helpers'
 
 const FROM = '2026-12-01'
 const TO = '2026-12-31'
 const TODAY = '2026-12-24'
+
+const shift = (iso: string, n: number) => new Date(Date.parse(iso + 'T12:00:00Z') + n * 86_400_000).toISOString().slice(0, 10)
+/** The weekday asked for, seven to thirteen days ahead: inside the two-week plan whatever the hour of the run. */
+function ahead(today: string, weekday: number): string {
+  for (let i = 7; i < 14; i++) {
+    const date = shift(today, i)
+    if (new Date(date + 'T12:00:00Z').getUTCDay() === weekday) return date
+  }
+  throw new Error('no such weekday ahead')
+}
 
 let h: Awaited<ReturnType<typeof freshDb>>
 let db: Db
@@ -164,11 +176,67 @@ describe('training-day targets', () => {
     await garminLinked(garminOnly.id)
     await db.insert(garminActivities).values({ userId: garminOnly.id, activityId: '1001', date: '2026-12-20', type: 'running', name: 'Run', minutes: 30 })
     expect(await trainingOn(garminOnly, '2026-12-20')).toBe(true)
-    expect(await trainingOn(garminOnly, '2026-12-22')).toBe(false) // no plan without openGym
+    expect(await trainingOn(garminOnly, '2026-12-22')).toBe(false) // a day Garmin did not record
 
     const openGymOnly = await account({ dayTargets: conf })
     await openGymLinked(openGymOnly.id, ogWorkouts, plan)
     expect(await trainingOn(openGymOnly, '2026-12-21')).toBe(true)
     expect(await trainingOn(openGymOnly, '2026-12-20')).toBe(false)
+  })
+
+  it('reads the days trained from the last 400 days only', async () => {
+    const u = await account({ dayTargets: conf })
+    await garminLinked(u.id)
+    const today = new Date().toISOString().slice(0, 10)
+    const older = shift(today, -500)
+    const recent = shift(today, -30)
+    await db.insert(garminActivities).values([
+      { userId: u.id, activityId: '1', date: older, type: 'running', name: 'Run', minutes: 30 },
+      { userId: u.id, activityId: '2', date: recent, type: 'running', name: 'Run', minutes: 30 },
+      { userId: u.id, activityId: '3', date: recent, type: 'strength_training', name: 'Push', minutes: 60 },
+    ])
+    expect(await trainingOn(u, older)).toBe(false) // before the history a sync keeps
+    expect(await trainingOn(u, recent)).toBe(true) // two activities on one day are that one day
+  })
+
+  it('keeps the fixed weekdays for the days ahead when there is no openGym account to plan them', async () => {
+    const u = await account({ dayTargets: { enabled: true, source: 'opengym', weekdays: [1, 3, 5], extraKcal: 200 } })
+    await garminLinked(u.id)
+    const today = new Date().toISOString().slice(0, 10)
+    const past = shift(today, -7)
+    await db.insert(garminActivities).values({ userId: u.id, activityId: '1001', date: past, type: 'running', name: 'Run', minutes: 30 })
+
+    const resolve = await dayTargetsResolver(db, u)
+    const base = { energy: 2500, protein: 170, carbohydrate: 280, fat: 80 }
+    const train = { targets: { energy: 2700, protein: 170, carbohydrate: 330, fat: 80 }, delta: 200, training: true, swapped: false }
+    // a day Garmin recorded is a training day, whatever the weekday says
+    expect(resolve(base, past)).toEqual(train)
+    // the days ahead follow the fixed weekdays: three a week, so a rest day gives 150 back
+    expect(resolve(base, ahead(today, 1))).toEqual(train)
+    expect(resolve(base, ahead(today, 2))).toEqual({ targets: { energy: 2350, protein: 170, carbohydrate: 243, fat: 80 }, delta: -150, training: false, swapped: false })
+  })
+})
+
+describe('what a screen shows of the training view', () => {
+  const empty = { linked: false, source: null, workouts: [], plan: {} }
+  const state = (over: Partial<ApiState<TrainingView>> = {}): ApiState<TrainingView> => ({ data: undefined, error: null, loading: false, reload: async () => {}, setData: () => {}, ...over })
+
+  it('shows no training when the route is not there: the on-phone build answers 404', () => {
+    expect(trainingOf(state({ error: new ApiError(404, 'not_found', 'No such route') }))).toEqual(empty)
+    // while the answer is on its way, and after any other failure, there is nothing to show either
+    expect(trainingOf(state({ loading: true }))).toEqual(empty)
+    expect(trainingOf(state({ error: new ApiError(0, 'offline', 'offline') }))).toEqual(empty)
+  })
+
+  it('shows what came back when the route answered', () => {
+    const view: TrainingView = { linked: true, source: 'garmin', workouts: [{ d: '2026-12-20', name: 'Push', minutes: 60, sets: 12, prs: 0 }], plan: {} }
+    expect(trainingOf(state({ data: view }))).toBe(view)
+  })
+
+  it('names a day with several activities by the first and how many more, always as a string', () => {
+    expect(trainingLabel([])).toBe('')
+    expect(trainingLabel([{ name: 'Push' }])).toBe('Push')
+    expect(trainingLabel([{ name: 'Push' }, { name: 'Morning run' }])).toBe('Push +1')
+    expect(trainingLabel([{ name: 'Push' }, { name: 'Morning run' }, { name: 'Ride' }])).toBe('Push +2')
   })
 })

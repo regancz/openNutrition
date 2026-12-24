@@ -16,6 +16,7 @@ import { useSwipeNav } from '@/lib/client/useSwipeNav'
 import type { MessageKey } from '@/i18n'
 import { intlLocale } from '@/i18n/locales'
 import type { TrainingView } from '@/modules/integration/training'
+import { trainingLabel, trainingOf } from '@/lib/client/training'
 
 type View = 'week' | 'month' | 'year'
 type RingDay = RingValues & { date: string; logged: boolean; partial: string[] }
@@ -47,7 +48,9 @@ export default function CalendarPage() {
   const [from, to] = range(view, anchor)
   const data = useApi<{ days: RingDay[] }>(`/api/v1/analytics/rings?from=${from}&to=${to}`)
   const training = useApi<TrainingView>(`/api/v1/integration/training?from=${from}&to=${to}`)
-  const trained = new Map((training.data?.workouts ?? []).map((w) => [w.d, w]))
+  // a request that failed is no training data (the on-phone build has no training route); every activity of a day is kept
+  const trained = new Map<string, TrainingView['workouts']>()
+  for (const w of trainingOf(training).workouts) trained.set(w.d, [...(trained.get(w.d) ?? []), w])
   const conf = userRings(user)
   const ringsFor = (d: RingDay | undefined) => ringSpecs(conf, d)
   const byDate = new Map((data.data?.days ?? []).map((d) => [d.date, d]))
@@ -119,7 +122,7 @@ export default function CalendarPage() {
                       onClick={() => (d === selected ? router.push(d === today ? '/' : `/?date=${d}`) : go('month', anchor, d))}
                     >
                       <span className="cal-n">{Number(d.slice(8))}</span>
-                      {trained.has(d) && <span className="cal-train" aria-label={trained.get(d)!.name}><Icon name="dumbbell" /></span>}
+                      {trained.has(d) && <span className="cal-train" aria-label={trainingLabel(trained.get(d)!)}><Icon name="dumbbell" /></span>}
                       {!out && <ActivityRings rings={ringsFor(byDate.get(d))} size={34} animate={false} />}
                     </button>
                   )
@@ -142,7 +145,7 @@ export default function CalendarPage() {
                   <ActivityRings rings={ringsFor(day)} size={46} />
                   <span className="lrow-m">
                     <RingValues day={day} compact />
-                    {trained.has(d) && <span className="small text-acc-ink inline-flex items-center gap-1 mt-0.5"><Icon name="dumbbell" /> {trained.get(d)!.name}</span>}
+                    {trained.has(d) && <span className="small text-acc-ink inline-flex items-center gap-1 mt-0.5"><Icon name="dumbbell" /> {trainingLabel(trained.get(d)!)}</span>}
                   </span>
                   <span className="lrow-c"><Icon name="chevronRight" /></span>
                 </Link>

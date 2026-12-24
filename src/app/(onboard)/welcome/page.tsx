@@ -19,6 +19,7 @@ import type { Supplement, User } from '@/lib/client/types'
 import { PACE_PCT_PER_WEEK, paceKgPerWeek, suggestTargets, type Everyday, type Goal, type Pace, type Sex } from '@/lib/targets'
 import type { MessageKey } from '@/i18n'
 import type { TrainingView } from '@/modules/integration/training'
+import { trainingOf } from '@/lib/client/training'
 
 type Step = 'intro' | 'goal' | 'pace' | 'body' | 'activity' | 'result' | 'meals' | 'supps' | 'done'
 const FULL: Step[] = ['intro', 'goal', 'pace', 'body', 'activity', 'result', 'meals', 'supps', 'done']
@@ -82,9 +83,11 @@ export default function WelcomePage() {
   // with a training account linked: the latest weigh-in and the training days of the last four weeks
   const today0 = localISO()
   const since = addDays(today0, -28)
-  const view = useApi<TrainingView>(`/api/v1/integration/training?from=${since}&to=${today0}`)
+  const trainingState = useApi<TrainingView>(`/api/v1/integration/training?from=${since}&to=${today0}`)
   const lastW = useApi<{ items: { weightKg: number }[] }>(`/api/v1/body-weights?from=${addDays(today0, -60)}&to=${today0}`)
-  const viewDays = view.data?.linked && view.data.workouts.length ? Math.min(7, Math.round(new Set(view.data.workouts.map((w) => w.d)).size / 4)) : null
+  // a request that failed is no training data (the on-phone build has no training route): the answer stays 3
+  const view = trainingOf(trainingState)
+  const viewDays = view.linked && view.workouts.length ? Math.min(7, Math.round(new Set(view.workouts.map((w) => w.d)).size / 4)) : null
   const lastKg = lastW.data?.items.at(-1)?.weightKg ?? null
   const weight = weightIn !== undefined ? weightIn : (lastKg ? Math.round((imperial ? lastKg * 2.2046226218 : lastKg) * 10) / 10 : null)
   const trainingDays = trainingIn ?? viewDays ?? 3

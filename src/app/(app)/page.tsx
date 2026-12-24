@@ -33,6 +33,7 @@ import type { Day, Entry, Food, StackItem, Targets, Totals } from '@/lib/client/
 import type { MessageKey } from '@/i18n'
 import type { NutrientCode } from '@/lib/nutrients/registry'
 import type { TrainingView } from '@/modules/integration/training'
+import { trainingOf } from '@/lib/client/training'
 import { syncDayToHealth } from '@/lib/client/appleHealth'
 import { proteinFeedings, sessionKcal, usualStartMinutes } from '@/lib/training'
 import { todayHidden, todayVisible, type TodayCard } from '@/lib/todayLayout'
@@ -1139,12 +1140,14 @@ function WeekPill({ today }: { today: string }) {
 function TrainingChip({ date, weightKg }: { date: string; weightKg: number | null }) {
   const { t, fmt } = useApp()
   const r = useApi<TrainingView>(`/api/v1/integration/training?from=${addDays(date, -28)}&to=${date}`)
-  if (!r.data?.linked) return null
-  const done = r.data.workouts.filter((w) => w.d === date)
-  const planned = r.data.plan[date]
+  // a request that failed is no training data (the on-phone build has no training route): nothing to show
+  const view = trainingOf(r)
+  if (!view.linked) return null
+  const done = view.workouts.filter((w) => w.d === date)
+  const planned = view.plan[date]
   if (!done.length && !planned) return null
   // only today: "usually around 17:00" and the fuel hint make no sense for next Thursday
-  const usual = date === localISO() ? usualStart(r.data.workouts, fmt) : null
+  const usual = date === localISO() ? usualStart(view.workouts, fmt) : null
   return (
     <>
       {done.map((w, i) => {
@@ -1179,7 +1182,8 @@ function ProteinMeals({ day, weightKg, target, date }: { day: Day; weightKg: num
   const meals = day.meals.filter((m) => m.entries.length)
   if (!meals.length || (!weightKg && !target)) return null
   const f = proteinFeedings(day.meals.map((m) => m.subtotal.totals.protein ?? 0), weightKg, target, user.settings.mealSlots.length)
-  const lifted = !!r.data?.workouts.some((w) => w.d === date)
+  // no answer at all (the on-phone build has no training route) reads as a day nothing was trained
+  const lifted = trainingOf(r).workouts.some((w) => w.d === date)
   return (
     <div className="pmeals" role="group" aria-label={`${t('pmeals.title')}: ${t('pmeals.count', { n: Math.min(f.count, f.goal), goal: f.goal })}`}>
       <div className="pmeals-h">
