@@ -159,6 +159,17 @@ describe('exchangeTicket', () => {
   })
 
   it.each([
+    ['an empty access token', { access_token: '', refresh_token: 'di-refresh', expires_in: 3600 }],
+    ['an empty refresh token', { access_token: 'di-access', refresh_token: '', expires_in: 3600 }],
+  ])('refuses a 2xx that carries %s', async (_why, body) => {
+    const f = fakeFetch(() => json(body))
+    const e = await refusal(() => exchangeTicket({ region: 'intl', ticket: TICKET, fetchImpl: f }))
+
+    expect(e).toMatchObject({ status: 502, code: 'garmin_token_unavailable' })
+    expect(f).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
     ['no expires_in at all', undefined],
     ['an expires_in that is not a number', '3600'],
     ['an expires_in that is null', null],

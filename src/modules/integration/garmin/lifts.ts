@@ -41,5 +41,7 @@ export const GARMIN_LIFT_KEYS = {
 
 /** The key openGym tracks this Garmin exercise under, or null when it tracks none. */
 export function liftKeyFor(exercise: string): LiftKey | null {
+  // the map is a plain object literal, so `toString` and `__proto__` are names it inherits, not lifts it maps
+  if (!Object.hasOwn(GARMIN_LIFT_KEYS, exercise)) return null
   return (GARMIN_LIFT_KEYS as Record<string, LiftKey | undefined>)[exercise] ?? null
 }

@@ -448,4 +448,11 @@ describe('liftKeyFor', () => {
     expect(liftKeyFor('LEG_CURL')).toBeNull()
     expect(liftKeyFor('')).toBeNull()
   })
+
+  it('answers null for a name that is only a member of the object prototype', () => {
+    // the map is a plain object literal, so an inherited member must never be read as a lift key
+    for (const inherited of ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'valueOf']) {
+      expect(liftKeyFor(inherited), inherited).toBeNull()
+    }
+  })
 })

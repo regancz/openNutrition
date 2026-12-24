@@ -34,6 +34,15 @@ describe('sealed session', () => {
     expect(() => openSession(secret, copied, '')).toThrow()
   })
 
+  it('refuses a cipher that is too short to hold an iv, a tag and a body', () => {
+    const truncated = [
+      '',
+      Buffer.alloc(10).toString('base64'), // fewer bytes than iv (12) + tag (16)
+      Buffer.alloc(28).toString('base64'), // iv and tag, and not one byte of body
+    ]
+    for (const cipher of truncated) expect(() => openSession(secret, cipher, USER), JSON.stringify(cipher)).toThrow('The stored Garmin session could not be opened')
+  })
+
   it('refuses to seal anything that is not a session', () => {
     const broken: unknown[] = [
       { ...session, diToken: '' },

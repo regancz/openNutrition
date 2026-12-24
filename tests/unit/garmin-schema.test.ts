@@ -6,6 +6,20 @@ import { bodyWeights, garminActivities, garminDays, garminLinks, users } from '@
 let h: Awaited<ReturnType<typeof createDb>>
 let userId: string
 
+/**
+ * The error the database itself refused with, out of the wrapper drizzle puts around it. Reading the
+ * cause keeps the assertion about what the database said, rather than about anything that happened to throw.
+ */
+async function refusal(run: () => Promise<unknown>): Promise<{ message: string; constraint?: string }> {
+  try {
+    await run()
+  } catch (e) {
+    const cause = (e as { cause?: { message?: string; constraint?: string } }).cause
+    return { message: String(cause?.message ?? (e as Error).message), constraint: cause?.constraint }
+  }
+  throw new Error('expected the database to refuse, got none')
+}
+
 beforeAll(async () => {
   h = await createDb('pglite:memory')
   const [u] = await h.db
@@ -45,6 +59,13 @@ describe('garmin schema', () => {
   })
 
   it('has one day per user and date', async () => {
-    await expect(h.db.insert(garminDays).values({ userId, date: '2026-12-24', steps: 1 })).rejects.toThrow()
+    // a date no other test here inserts, and its own first row: this stands on its own, and the
+    // refusal it looks for is the one the primary key gives, not whatever else might throw
+    const date = '2026-01-15'
+    await h.db.insert(garminDays).values({ userId, date, steps: 1 })
+
+    const refused = await refusal(() => h.db.insert(garminDays).values({ userId, date, steps: 2 }))
+    expect(refused.message).toMatch(/duplicate key/i)
+    expect(refused.constraint).toBe('garmin_days_user_id_date_pk')
   })
 })

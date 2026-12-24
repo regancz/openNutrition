@@ -97,10 +97,15 @@ async function ask(region: GarminRegion, diClientId: string, form: URLSearchPara
   }
 }
 
+/** A token is only a token when it is a string with something in it: an empty one is no pair at all. */
+const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0
+
 /**
- * The pair and its expiry out of a 2xx answer; anything else in there is no token at all. `expires_in`
- * is only seconds: when it is missing, or names no real date, the token's own `exp` is the expiry,
- * and a pair with no expiry anywhere is refused rather than kept.
+ * The pair and its expiry out of a 2xx answer; anything else in there is no token at all. An empty
+ * token is no token: it would only be refused later, by a module that owes its caller a typed
+ * refusal rather than a plain error. `expires_in` is only seconds: when it is missing, or names no
+ * real date, the token's own `exp` is the expiry, and a pair with no expiry anywhere is refused
+ * rather than kept.
  */
 async function readTokens(res: Response, diClientId: string): Promise<{ session: GarminSession; expiresAt: Date }> {
   let data: unknown
@@ -112,7 +117,7 @@ async function readTokens(res: Response, diClientId: string): Promise<{ session:
   const answer = data as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null
   const diToken = answer?.access_token
   const diRefreshToken = answer?.refresh_token
-  if (typeof diToken !== 'string' || typeof diRefreshToken !== 'string') throw unavailable()
+  if (!nonEmpty(diToken) || !nonEmpty(diRefreshToken)) throw unavailable()
   const expiresIn = answer?.expires_in
   const fromSeconds = typeof expiresIn === 'number' && Number.isFinite(expiresIn) ? moment(Date.now() + expiresIn * 1000) : null
   const expiresAt = fromSeconds ?? tokenExpiry(diToken)
