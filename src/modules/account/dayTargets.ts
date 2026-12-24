@@ -17,14 +17,17 @@ const DAY_MS = 86_400_000
 /** How far back the days trained are read: the history a sync keeps. */
 const HISTORY_DAYS = 400
 
+const shift = (date: string, days: number) => new Date(Date.parse(`${date}T12:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10)
+
 /**
- * The coming PLAN_DAYS days as the fixed weekdays say, the way a schedule without openGym answers:
- * openGym's plan is the only plan there is, so with Garmin alone the weekdays stand in for it.
+ * PLAN_DAYS days from `from` on as the fixed weekdays say, the way a schedule without openGym
+ * answers: openGym's plan is the only plan there is, so with Garmin alone the weekdays stand in for
+ * it. `from` is the server's yesterday, so the person's own today (a day behind west of UTC) is in it.
  */
-function weekdayPlan(conf: DayTargetsConf, today: string): Record<string, string> {
+function weekdayPlan(conf: DayTargetsConf, from: string): Record<string, string> {
   const plan: Record<string, string> = {}
   for (let i = 0; i < PLAN_DAYS; i++) {
-    const day = new Date(Date.parse(today + 'T12:00:00Z') + i * DAY_MS)
+    const day = new Date(Date.parse(from + 'T12:00:00Z') + i * DAY_MS)
     plan[day.toISOString().slice(0, 10)] = conf.weekdays.includes(day.getUTCDay()) ? 'training' : 'rest'
   }
   return plan
@@ -41,13 +44,15 @@ async function trainingDays(db: Db, userId: string, conf: DayTargetsConf): Promi
   const [og] = await db.select({ workouts: opengymLinks.workouts, plan: opengymLinks.plan }).from(opengymLinks).where(eq(opengymLinks.userId, userId))
   const [garmin] = await db.select({ userId: garminLinks.userId }).from(garminLinks).where(eq(garminLinks.userId, userId))
   if (!garmin) return og ? { done: new Set(og.workouts.map((w) => w.d)), plan: og.plan } : null
-  // distinct dates of the history a sync keeps, not every activity row: this runs on each request
-  const since = new Date(Date.parse(today + 'T12:00:00Z') - HISTORY_DAYS * DAY_MS).toISOString().slice(0, 10)
+  // distinct dates of the history a sync keeps, not every activity row: this runs on each request.
+  // Both this and the plan start a day early: the person asks about their own day, which west of UTC
+  // is the server's yesterday.
+  const since = shift(today, -HISTORY_DAYS - 1)
   const days = await db
     .selectDistinct({ date: garminActivities.date })
     .from(garminActivities)
     .where(and(eq(garminActivities.userId, userId), gte(garminActivities.date, since)))
-  return { done: new Set(days.map((d) => d.date)), plan: og ? og.plan : weekdayPlan(conf, today) }
+  return { done: new Set(days.map((d) => d.date)), plan: og ? og.plan : weekdayPlan(conf, shift(today, -1)) }
 }
 
 export async function dayTargetsResolver(db: Db, user: User): Promise<DayResolver> {

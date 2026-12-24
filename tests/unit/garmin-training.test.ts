@@ -17,9 +17,9 @@ const TO = '2026-12-31'
 const TODAY = '2026-12-24'
 
 const shift = (iso: string, n: number) => new Date(Date.parse(iso + 'T12:00:00Z') + n * 86_400_000).toISOString().slice(0, 10)
-/** The weekday asked for, seven to thirteen days ahead: inside the two-week plan whatever the hour of the run. */
+/** The weekday asked for, six to twelve days ahead: inside the two-week plan (which starts a day early) whatever the hour of the run. */
 function ahead(today: string, weekday: number): string {
-  for (let i = 7; i < 14; i++) {
+  for (let i = 6; i < 13; i++) {
     const date = shift(today, i)
     if (new Date(date + 'T12:00:00Z').getUTCDay() === weekday) return date
   }
@@ -153,41 +153,62 @@ describe('the training view', () => {
 })
 
 describe('training-day targets', () => {
+  // every date relative to today: a fixed one would leave the 400 days the days trained are read from
+  const today = new Date().toISOString().slice(0, 10)
+  const garminDay = shift(today, -3)
+  const ogDay = shift(today, -2)
+  const planDay = shift(today, -1)
+  const restDay = today
+  /** Before the plan's two weeks and without a Garmin activity: a rest day. */
+  const outside = shift(today, -30)
   const conf = { enabled: true, source: 'opengym' as const, weekdays: [1], extraKcal: 200 }
-  const plan = { '2026-12-22': 'Legs', '2026-12-23': 'rest' }
-  const ogWorkouts: OpenGymWorkout[] = [{ d: '2026-12-21', name: 'Pull', minutes: 45, sets: 10, prs: 0 }]
+  const plan = { [planDay]: 'Legs', [restDay]: 'rest' }
+  const ogWorkouts: OpenGymWorkout[] = [{ d: ogDay, name: 'Pull', minutes: 45, sets: 10, prs: 0 }]
 
   const trainingOn = async (u: typeof users.$inferSelect, date: string) => (await dayTargetsResolver(db, u))({ energy: 2500 }, date).training
 
   it('follows the days Garmin recorded while a Garmin account is linked', async () => {
     const u = await account({ dayTargets: conf })
     await garminLinked(u.id)
-    await db.insert(garminActivities).values({ userId: u.id, activityId: '1001', date: '2026-12-20', type: 'running', name: 'Run', minutes: 30 })
+    await db.insert(garminActivities).values({ userId: u.id, activityId: '1001', date: garminDay, type: 'running', name: 'Run', minutes: 30 })
     await openGymLinked(u.id, ogWorkouts, plan)
 
-    expect(await trainingOn(u, '2026-12-20')).toBe(true) // Garmin's activity
-    expect(await trainingOn(u, '2026-12-21')).toBe(false) // openGym's workout is ignored
-    expect(await trainingOn(u, '2026-12-22')).toBe(true) // the plan still comes from openGym
-    expect(await trainingOn(u, '2026-12-23')).toBe(false)
+    expect(await trainingOn(u, garminDay)).toBe(true) // Garmin's activity
+    expect(await trainingOn(u, ogDay)).toBe(false) // openGym's workout is ignored
+    expect(await trainingOn(u, planDay)).toBe(true) // the plan still comes from openGym
+    expect(await trainingOn(u, restDay)).toBe(false)
   })
 
   it('follows Garmin without an openGym account, and openGym without a Garmin one', async () => {
     const garminOnly = await account({ dayTargets: conf })
     await garminLinked(garminOnly.id)
-    await db.insert(garminActivities).values({ userId: garminOnly.id, activityId: '1001', date: '2026-12-20', type: 'running', name: 'Run', minutes: 30 })
-    expect(await trainingOn(garminOnly, '2026-12-20')).toBe(true)
-    expect(await trainingOn(garminOnly, '2026-12-22')).toBe(false) // a day Garmin did not record
+    await db.insert(garminActivities).values({ userId: garminOnly.id, activityId: '1001', date: garminDay, type: 'running', name: 'Run', minutes: 30 })
+    expect(await trainingOn(garminOnly, garminDay)).toBe(true)
+    expect(await trainingOn(garminOnly, outside)).toBe(false) // a day Garmin did not record
 
     const openGymOnly = await account({ dayTargets: conf })
     await openGymLinked(openGymOnly.id, ogWorkouts, plan)
-    expect(await trainingOn(openGymOnly, '2026-12-21')).toBe(true)
-    expect(await trainingOn(openGymOnly, '2026-12-20')).toBe(false)
+    expect(await trainingOn(openGymOnly, ogDay)).toBe(true)
+    expect(await trainingOn(openGymOnly, garminDay)).toBe(false)
+  })
+
+  it('answers for a client a day behind: the server\'s yesterday is inside the plan and the read', async () => {
+    const yesterday = shift(today, -1)
+    const weekday = new Date(yesterday + 'T12:00:00Z').getUTCDay()
+    // an activity of the person's own today, which west of UTC the server still calls yesterday
+    const withActivity = await account({ dayTargets: conf })
+    await garminLinked(withActivity.id)
+    await db.insert(garminActivities).values({ userId: withActivity.id, activityId: '1', date: yesterday, type: 'running', name: 'Run', minutes: 30 })
+    expect(await trainingOn(withActivity, yesterday)).toBe(true)
+    // and the schedule reaches that day as well, with nothing recorded on it
+    const withPlan = await account({ dayTargets: { ...conf, weekdays: [weekday] } })
+    await garminLinked(withPlan.id)
+    expect(await trainingOn(withPlan, yesterday)).toBe(true)
   })
 
   it('reads the days trained from the last 400 days only', async () => {
     const u = await account({ dayTargets: conf })
     await garminLinked(u.id)
-    const today = new Date().toISOString().slice(0, 10)
     const older = shift(today, -500)
     const recent = shift(today, -30)
     await db.insert(garminActivities).values([
@@ -202,7 +223,6 @@ describe('training-day targets', () => {
   it('keeps the fixed weekdays for the days ahead when there is no openGym account to plan them', async () => {
     const u = await account({ dayTargets: { enabled: true, source: 'opengym', weekdays: [1, 3, 5], extraKcal: 200 } })
     await garminLinked(u.id)
-    const today = new Date().toISOString().slice(0, 10)
     const past = shift(today, -7)
     await db.insert(garminActivities).values({ userId: u.id, activityId: '1001', date: past, type: 'running', name: 'Run', minutes: 30 })
 
