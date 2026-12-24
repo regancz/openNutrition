@@ -10,6 +10,7 @@ import { SwipeRow } from '@/components/SwipeRow'
 import { DatePill, NumberInput, Sheet, Skeleton, errorText, toast } from '@/components/ui'
 import { api, invalidate, useApi } from '@/lib/client/api'
 import { addDays, localISO, relDay } from '@/lib/client/format'
+import { newestBodyFatDay } from '@/lib/garmin'
 import { CM_PER_IN, MEASURE_KINDS, navyBodyFat, waistToHeight, type MeasureKind } from '@/lib/measurements'
 import type { MessageKey } from '@/i18n'
 
@@ -26,6 +27,9 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
   const { t, fmt, user } = useApp()
   const today = localISO()
   const data = useApi<{ items: Row[] }>(`/api/v1/measurements?from=${addDays(today, -365)}&to=${today}`)
+  // the scale's own body fat, beside the tape: a request that failed (the app on the phone alone has
+  // no Garmin route) or an account that is not linked reads as no scale
+  const body = useApi<{ linked: boolean; days: { date: string; bodyFat: number | null }[] }>(`/api/v1/integration/garmin/body?from=${addDays(today, -365)}&to=${today}`)
   const [log, setLog] = useState(false)
   const [open, setOpen] = useState<MeasureKind | null>(null)
   const [date, setDate] = useState(today)
@@ -51,6 +55,10 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
   const tapeDate = [latest('neck')?.date, latest('waist')?.date].filter(Boolean).sort().at(-1)
   const measuredNewer = !!latest('bodyFat') && !!tapeDate && latest('bodyFat')!.date >= tapeDate
   const navy = measuredNewer ? null : navyBodyFat(profile?.sex, profile?.heightCm, { neck: latest('neck')?.value, waist: latest('waist')?.value, hips: latest('hips')?.value })
+  // the newest day the scale sent a body fat for, read-only, and never one of the measurements above,
+  // so the tape estimate and its "measured is newer" test stay as they were. A day the scale weighed
+  // without measuring a body fat must not hide the last day that has one.
+  const scaleFat = !body.error && body.data?.linked ? newestBodyFatDay(body.data.days) : null
   // started on the tape but the estimate cannot be made yet: say what is missing
   const navyMissing = navy !== null || measuredNewer || (!latest('neck') && !latest('waist'))
     ? []
@@ -150,6 +158,18 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
               </span>
             </div>
           )}
+        </div>
+      )}
+      {/* the scale's row stands on its own: someone who only steps on a scale has no tape rows */}
+      {scaleFat && (
+        <div className="sect-b mt-2">
+          <div className="lrow">
+            <span className="lrow-m">
+              <span className="lrow-t">{t('measure.garminBodyFat')}</span>
+              <span className="lrow-s">{fmt.date(scaleFat.date, { day: 'numeric', month: 'short' })}</span>
+            </span>
+            <span className="lrow-v num">{fmt.num(scaleFat.bodyFat, 1)} <small className="dim">%</small></span>
+          </div>
         </div>
       )}
 

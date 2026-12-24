@@ -15,6 +15,12 @@ This is the short version for people reading the code.
   if photo analysis is set up and you use it (with an outside provider only after you opt in); the
   Android APK's update check against opennutrition.ch, without account data. Product pictures from
   Open Food Facts load from their servers.
+- **Garmin, only if you connect an account.** The server reads your weight, body composition,
+  activities, sleep, HRV, stress and heart rate from Garmin and stores them in its own database.
+  Nothing from your diary or your account here is sent to Garmin, and the sign-in happens on
+  Garmin's own page, so your Garmin password never reaches this server. Disconnecting in Settings
+  removes the link, and "remove what Garmin imported" deletes the stored rows too; weights you
+  entered by hand stay. Details in [docs/integration-garmin.md](docs/integration-garmin.md).
 - **Health data** (Apple Health, Health Connect) is only ever written, after you switch it on, and
   never read.
 - **Leave any time.** Export everything as JSON or CSV and delete your account in Settings.

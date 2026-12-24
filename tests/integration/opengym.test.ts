@@ -6,7 +6,7 @@ import { DELETE as unlink, GET as linkStatus, POST as link } from '@/app/api/v1/
 import { POST as runSync } from '@/app/api/v1/integration/opengym/sync/route'
 import { GET as weights, POST as addWeight } from '@/app/api/v1/body-weights/route'
 import { candidates, remoteGoal, remotePlan, remoteWeights, remoteWorkouts } from '@/modules/integration/opengym'
-import { GET as trainingRoute } from '@/app/api/v1/integration/opengym/training/route'
+import { GET as trainingRoute } from '@/app/api/v1/integration/training/route'
 import { GET as me, PATCH as patchMe } from '@/app/api/v1/me/route'
 
 // a stand-in for an openGym server: health, config, pairing, /api/me and /api/data
@@ -143,11 +143,11 @@ describe('openGym body weight link', () => {
     rows = await list(u.cookie)
     expect(rows.map((r) => [r.date, r.weightKg])).toEqual([['2026-10-01', 79.8], ['2026-10-02', 79.5]])
 
-    // training days come along with the sync
+    // training days come along with the sync, and the merged view reads openGym while no Garmin account is linked
     Object.assign(remote, { workouts: [{ d: '2026-10-03', name: 'Push', start: 0, end: 3_600_000, entries: [] }] })
     await call(runSync, 'POST', '/x', { cookie: u.cookie })
     const tr = await call(trainingRoute, 'GET', '/x?from=2026-10-01&to=2026-10-05', { cookie: u.cookie })
-    expect(tr.json).toMatchObject({ linked: true, workouts: [{ d: '2026-10-03', name: 'Push', minutes: 60 }] })
+    expect(tr.json).toMatchObject({ linked: true, source: 'opengym', workouts: [{ d: '2026-10-03', name: 'Push', minutes: 60 }] })
 
     // the weight goal follows openGym, and leaves with it
     remote.targetW = 76.5

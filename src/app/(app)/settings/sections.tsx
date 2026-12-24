@@ -7,6 +7,7 @@ import { useApp } from '@/components/AppProvider'
 import Icon from '@/components/Icon'
 import { SwipeRow } from '@/components/SwipeRow'
 import { ImportPage } from './ImportPage'
+import { GarminSection } from './GarminSection'
 import { Invites } from './Invites'
 import { UpdatesPage } from './Updates'
 import { TutorialsPage } from './Tutorials'
@@ -1002,6 +1003,7 @@ function DataPage() {
     <>
       {IS_LOCAL && <PhoneBackup />}
       <OpenGymSection />
+      <GarminSection />
       <Section>
         {EXPORTS.map((x) => (
           // in the on-phone app a link to /api would leave the app: the file is handed over instead
