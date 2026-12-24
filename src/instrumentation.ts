@@ -1,11 +1,13 @@
 // Server start-up hook (Next.js): runs the reminder loops in the Node server (water every five
-// minutes, supplement doses every minute). Only users who turned them on and have a device.
+// minutes, supplement doses every minute). Only users who turned them on and have a device. Also
+// runs Garmin's background sync, which is not a reminder and is not switched off with them.
 export async function register() {
   if (process.env.NEXT_RUNTIME === 'nodejs' && process.env.NODE_ENV !== 'test') {
     const v = process.env.LOGIN_REQUIRED
     if (v !== undefined && v !== '' && !['1', 'true', 'yes', 'on'].includes(v.toLowerCase()))
       console.warn('LOGIN_REQUIRED=false: this server runs WITHOUT sign-in. Anyone who can reach it reads and changes the data. Keep it on your own network or VPN.')
     stopCleanly()
+    await startGarminLoop()
   }
   if (process.env.NEXT_RUNTIME !== 'nodejs' || process.env.NODE_ENV === 'test' || process.env.REMINDERS === 'off') return
   const g = globalThis as unknown as { __onReminders?: boolean }
@@ -13,7 +15,6 @@ export async function register() {
   g.__onReminders = true
   const { getDb } = await import('./db')
   const { fastingTick, logReminderTick, proteinNudgeTick, supplementTick, weighInTick, waterTick, weeklyTick } = await import('./modules/push/service')
-  const { garminTick } = await import('./modules/integration/garmin/sync')
   const run = async () => {
     try {
       await waterTick(await getDb())
@@ -54,8 +55,20 @@ export async function register() {
       console.error('supplement reminders:', (e as Error).message)
     }
   }
-  // Garmin: the same stale check a page makes, for accounts nobody has open. A run that failed is
-  // already on its link, so a pass that cannot even list the accounts only says so.
+  setTimeout(run, 30_000)
+  setInterval(run, 5 * 60_000)
+  setInterval(runSupp, 60_000)
+}
+
+// Garmin's background sync: every linked account is offered a sync, each in its own try/catch. It is
+// not a reminder, so REMINDERS=off does not turn it off; it still runs in the Node server only, and
+// never under NODE_ENV=test.
+async function startGarminLoop() {
+  const g = globalThis as unknown as { __onGarmin?: boolean }
+  if (g.__onGarmin) return
+  g.__onGarmin = true
+  const { getDb } = await import('./db')
+  const { garminTick } = await import('./modules/integration/garmin/sync')
   const runGarmin = async () => {
     try {
       await garminTick(await getDb())
@@ -63,10 +76,7 @@ export async function register() {
       console.error('garmin sync:', (e as Error).message)
     }
   }
-  setTimeout(run, 30_000)
   setTimeout(runGarmin, 30_000)
-  setInterval(run, 5 * 60_000)
-  setInterval(runSupp, 60_000)
   setInterval(runGarmin, 6 * 60 * 60_000)
 }
 

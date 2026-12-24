@@ -131,15 +131,6 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
               <span className="lrow-c"><Icon name="chevronRight" /></span>
             </button>
           ))}
-          {scaleFat && (
-            <div className="lrow">
-              <span className="lrow-m">
-                <span className="lrow-t">{t('measure.garminBodyFat')}</span>
-                <span className="lrow-s">{fmt.date(scaleFat.date, { day: 'numeric', month: 'short' })}</span>
-              </span>
-              <span className="lrow-v num">{fmt.num(scaleFat.bodyFat, 1)} <small className="dim">%</small></span>
-            </div>
-          )}
           {whtr !== null && (
             <div className="lrow">
               <span className="lrow-m">
@@ -166,6 +157,18 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
               </span>
             </div>
           )}
+        </div>
+      )}
+      {/* the scale's row stands on its own: someone who only steps on a scale has no tape rows */}
+      {scaleFat && (
+        <div className="sect-b mt-2">
+          <div className="lrow">
+            <span className="lrow-m">
+              <span className="lrow-t">{t('measure.garminBodyFat')}</span>
+              <span className="lrow-s">{fmt.date(scaleFat.date, { day: 'numeric', month: 'short' })}</span>
+            </span>
+            <span className="lrow-v num">{fmt.num(scaleFat.bodyFat, 1)} <small className="dim">%</small></span>
+          </div>
         </div>
       )}
 
