@@ -8,23 +8,11 @@ import { Row, Section, Segmented, errorText, toast } from '@/components/ui'
 import { ApiError, api, invalidate, useApi } from '@/lib/client/api'
 import { IS_LOCAL } from '@/lib/client/local'
 import type { T } from '@/i18n'
-
-/** What GET /api/v1/integration/garmin answers (GarminStatus in modules/integration/garmin/sync.ts). */
-interface GarminStatus {
-  linked: boolean
-  region: 'intl' | 'cn'
-  signInUrl: string
-  remoteName: string | null
-  lastSyncAt: string | null
-  lastError: string | null
-  imported: number
-  needsReauth: boolean
-  backfilling: boolean
-  tokenExpiresAt: string | null
-}
+// what GET /api/v1/integration/garmin answers; a type import, erased at compile time, so no server module reaches the client bundle
+import type { GarminStatus } from '@/modules/integration/garmin/sync'
 
 /** The refusals a person can do something about; anything else reads as the shared error text. */
-function refusal(e: unknown, t: T): string {
+export function refusal(e: unknown, t: T): string {
   if (e instanceof ApiError) {
     // a sync or a connect holds the account (garmin_sync_running), or it is being unlinked (garmin_sync_cancelled)
     if (e.status === 409) return t('gm.error.busy')
@@ -52,6 +40,8 @@ function GarminPanel() {
   const [busy, setBusy] = useState<string | null>(null)
   const data = st.data
   const run = async (what: string, fn: () => Promise<void>) => {
+    // one action at a time: a second tap on a row while a run is in flight does nothing
+    if (busy !== null) return
     setBusy(what)
     try {
       await fn()
@@ -84,7 +74,10 @@ function GarminPanel() {
             }
           />
           {data.backfilling && <Row icon="clock" tint="var(--grey)" title={t('gm.backfilling')} />}
-          {data.needsReauth && <Row icon="warning" tint="var(--orange)" title={t('gm.reauth')} />}
+          {data.needsReauth && (
+            // unlink only: everything Garmin imported stays, and the next connect imports the history again
+            <Row icon="warning" tint="var(--orange)" title={t('gm.reauth')} onClick={() => void run('reauth', async () => { await api('/api/v1/integration/garmin', { method: 'DELETE' }) })} />
+          )}
           <Row
             title={<span className="text-[var(--red-t)]">{t('gm.disconnect')}</span>}
             onClick={() => {
@@ -103,14 +96,14 @@ function GarminPanel() {
             <p className="small muted">{t('gm.cn.unsupported')}</p>
           ) : (
             <>
-              <button className="btn tinted" onClick={() => window.open(data.signInUrl, '_blank', 'noreferrer noopener')}>{t('gm.open')}</button>
+              <a className="btn tinted" href={data.signInUrl} target="_blank" rel="noreferrer noopener">{t('gm.open')}</a>
               <ol className="og-steps small muted my-3">
                 <li>{t('gm.step1')}</li>
                 <li>{t('gm.step2')}</li>
                 <li>{t('gm.step3')}</li>
               </ol>
               <label className="lbl" htmlFor="gm-ticket">{t('gm.paste')}</label>
-              <input id="gm-ticket" className="field on2 mb-3" autoCapitalize="off" autoComplete="off" spellCheck={false} value={ticket} onChange={(e) => setTicket(e.target.value)} />
+              <input id="gm-ticket" className="field on2 mb-3" autoCapitalize="off" autoComplete="off" spellCheck={false} maxLength={4096} value={ticket} onChange={(e) => setTicket(e.target.value)} />
               {/* the route wants four characters once trimmed: less is not worth a request */}
               <button className="btn primary" disabled={busy !== null || ticket.trim().length < 4} onClick={() => void run('link', async () => { await api('/api/v1/integration/garmin', { body: { region, ticket } }); setTicket('') })}>
                 {busy === 'link' ? t('common.loading') : t('gm.connect')}

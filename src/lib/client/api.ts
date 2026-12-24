@@ -90,8 +90,11 @@ async function send<T>(path: string, opts: Opts & { key?: string; timeout?: numb
   }
   if (!res.ok) {
     const err = (data as { error?: { code?: string; message?: string; details?: unknown } } | null)?.error
-    if (res.status === 401 && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('on:unauthenticated'))
-    throw new ApiError(res.status, err?.code ?? (data as { status?: string } | null)?.status ?? 'http_' + res.status, err?.message ?? res.statusText, err?.details ?? data)
+    const code = err?.code ?? (data as { status?: string } | null)?.status ?? 'http_' + res.status
+    // Garmin answers "sign in again" as a 401 of its own (a ticket or a session it no longer takes):
+    // that is the page's answer to show, so it must not end the session and lose the page and the ticket
+    if (res.status === 401 && typeof window !== 'undefined' && !code.startsWith('garmin_')) window.dispatchEvent(new CustomEvent('on:unauthenticated'))
+    throw new ApiError(res.status, code, err?.message ?? res.statusText, err?.details ?? data)
   }
   return data as T
 }
