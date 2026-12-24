@@ -371,6 +371,7 @@ describe('connect', () => {
     const e = await refusal(() => connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: fakeClient().client, fetchImpl }))
 
     expect(e).toMatchObject({ status: 409, code: 'garmin_sync_cancelled' })
+    expect(e.message).toBe('This account is being unlinked') // a connect is told about the account, not about a sync
     expect(fetchImpl).not.toHaveBeenCalled()
     fake.release()
     await expect(run).rejects.toMatchObject({ status: 409, code: 'garmin_sync_cancelled' })
@@ -742,6 +743,65 @@ describe('sync', () => {
     await tick()
     expect(fetchImpl).not.toHaveBeenCalled()
     expect((await linkOf(id)).lastError).toBe('Garmin no longer accepts this session')
+  })
+
+  it('refuses a sync while a connect is under way: the connect owns the account', async () => {
+    const id = await account()
+    await linked(id) // a run could start on this one, and that is what must not happen beside a connect
+    let open: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      open = () => resolve()
+    })
+    // the ticket exchange has not answered yet, so the connect is in flight
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      await gate
+      return new Response(JSON.stringify({ access_token: SESSION.diToken, refresh_token: SESSION.diRefreshToken, expires_in: 3600 }), { status: 200 })
+    })
+    const connecting = connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: fakeClient({ summary: DAILY_SUMMARY }).client, fetchImpl, now: NOW })
+    const other = fakeClient()
+
+    await expect(sync(db, id, { client: other.client, now: NOW })).rejects.toMatchObject({ status: 409, code: 'garmin_sync_running' })
+
+    expect(other.calls).toEqual(NO_CALLS)
+    open()
+    expect((await connecting).linked).toBe(true)
+    // and once the connect is over, a sync runs as usual: it needs no token request, so nothing here reaches the network
+    const net = vi.fn<typeof fetch>(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', net)
+    await sync(db, id, { client: other.client }) // the clock it reads is the one the connect stored its expiry against
+    expect(net).not.toHaveBeenCalled()
+    expect(other.calls.weightRange).toBe(1)
+  })
+
+  it('lets a sync run after a connect that failed', async () => {
+    const id = await account()
+    const before = await linked(id)
+    // a profile with no display name ends the connect, after the ticket was spent
+    const failing = fakeClient({ profile: { fullName: 'Ada Lovelace' } })
+    await expect(connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: failing.client, fetchImpl: tokenEndpoint() })).rejects.toMatchObject({ status: 502, code: 'garmin_profile_unreadable' })
+    const fake = fakeClient({ weight: weightRange([TODAY, 80.4]) })
+
+    const out = await sync(db, id, { client: fake.client, now: NOW })
+
+    expect(out.changed).toBeGreaterThan(0)
+    expect(fake.calls.weightRange).toBe(1)
+    expect((await linkOf(id)).sessionCipher).toBe(before.sessionCipher) // the connect that failed stored nothing
+  })
+
+  it('stops between two per-day calls: a flagged run sends no further request', async () => {
+    const id = await account()
+    await linked(id)
+    // the second call is the first day's daily summary: the flag is set while that one is in flight
+    const fake = fakeClient({ summary: DAILY_SUMMARY }, 2)
+    const run = sync(db, id, { client: fake.client, now: NOW })
+    await fake.blocked
+    const unlinked = disconnect(db, id, true)
+    fake.release()
+
+    await expect(run).rejects.toMatchObject({ status: 409, code: 'garmin_sync_cancelled' })
+    await unlinked
+    // the check runs before each of a day's five paths, so only the one already in flight was made
+    expect(fake.calls).toMatchObject({ weightRange: 1, dailySummary: 1, sleep: 0, hrv: 0, stress: 0, trainingStatus: 0, activities: 0 })
   })
 })
 

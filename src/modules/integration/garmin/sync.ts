@@ -54,10 +54,22 @@ const inFlight = new Map<string, Promise<{ changed: number; removed: number }>>(
 const lastAttempt = new Map<string, number>()
 /** Accounts whose link is being removed right now: a run that sees this stops before its next step. */
 const cancelled = new Set<string>()
+/** Accounts whose ticket is being exchanged right now: nothing else may talk to Garmin for them. */
+const connecting = new Set<string>()
 
 const CANCELLED = 'garmin_sync_cancelled'
 /** A run that was stopped on purpose: it writes nothing more, prunes nothing, and is not a failure to record. */
 const stopError = () => new HttpError(409, CANCELLED, 'This sync was stopped because the account was unlinked')
+/** What a connect is told while its account is being unlinked: the code a stopped sync uses, in its own words. */
+const unlinkingError = () => new HttpError(409, CANCELLED, 'This account is being unlinked')
+/** What anything is told while a sync or a connect already holds the account. */
+const busyError = () => new HttpError(409, 'garmin_sync_running', 'A Garmin sync or connect is already running for this account')
+
+interface ConnectDeps {
+  client?: GarminClient
+  fetchImpl?: typeof fetch
+  now?: Date
+}
 
 /** Seal a fresh session for this account and put it on the link, before it is used again. */
 async function storeSession(db: Db, secret: Buffer, userId: string, session: GarminSession, expiresAt: Date): Promise<void> {
@@ -221,25 +233,36 @@ export async function status(db: Db, userId: string): Promise<GarminStatus> {
 }
 
 /**
- * Link an account from the ticket the user pasted. The session is sealed for this account and stored
- * before any data is pulled: a ticket works once, so a hiccup while reading data must not cost the
- * person another sign-in. Today's daily summary is then pulled as a live check, and is the first day
- * of the history; the history itself is imported by the next sync.
+ * Link an account from the ticket the user pasted. One request stream per account: this refuses while
+ * a sync or another connect holds the account, or while it is being unlinked, and holds the account
+ * itself until its last request is made, so that a run started in the middle of it is refused.
  */
-export async function connect(
-  db: Db,
-  userId: string,
-  input: z.infer<typeof connectSchema>,
-  deps: { client?: GarminClient; fetchImpl?: typeof fetch; now?: Date } = {},
-): Promise<GarminStatus & { changed: number }> {
+export async function connect(db: Db, userId: string, input: z.infer<typeof connectSchema>, deps: ConnectDeps = {}): Promise<GarminStatus & { changed: number }> {
   const { region } = input
   // decided before anything is sent anywhere: this server speaks to Garmin's international service only
   if (region === 'cn') throw new HttpError(400, 'garmin_region_unsupported', 'Garmin China accounts cannot be connected')
   // one request stream per account: a run under way holds the link row, and an account that is being
   // unlinked must not come back
-  if (cancelled.has(userId)) throw stopError()
-  if (inFlight.has(userId)) throw new HttpError(409, 'garmin_sync_running', 'A Garmin sync is already running for this account')
-  const ticket = extractTicket(input.ticket)
+  if (cancelled.has(userId)) throw unlinkingError()
+  if (inFlight.has(userId) || connecting.has(userId)) throw busyError()
+  // held from here to the last request, so that a run started in the middle of this one is refused
+  // rather than overlapping its requests and its link row
+  connecting.add(userId)
+  try {
+    return await runConnect(db, userId, region, input.ticket, deps)
+  } finally {
+    connecting.delete(userId)
+  }
+}
+
+/**
+ * The connect itself: the ticket for a session, the session sealed and stored, and one day pulled as
+ * a live check. The session is stored before any data is pulled: a ticket works once, so a hiccup
+ * while reading data must not cost the person another sign-in. Today's daily summary is the first
+ * day of the history; the history itself is imported by the next sync.
+ */
+async function runConnect(db: Db, userId: string, region: GarminRegion, pasted: string, deps: ConnectDeps): Promise<GarminStatus & { changed: number }> {
+  const ticket = extractTicket(pasted)
   const secret = await garminSecret(db)
   let current = await exchangeTicket({ region, ticket, fetchImpl: deps.fetchImpl })
   // a refresh token rotates: a session Garmin hands out mid-connect is stored the moment it arrives,
@@ -302,6 +325,9 @@ export async function disconnect(db: Db, userId: string, removeImported: boolean
   // a run under way stops before its next step, and is waited for here: nothing can write after the deletes
   cancelled.add(userId)
   try {
+    // a connect under way would put the link straight back: it is refused, not waited for, so the
+    // person can unlink as soon as it is over
+    if (connecting.has(userId)) throw busyError()
     const running = inFlight.get(userId)
     if (running) await running.catch(() => {})
     await db.delete(garminLinks).where(eq(garminLinks.userId, userId))
@@ -320,6 +346,9 @@ export async function disconnect(db: Db, userId: string, removeImported: boolean
 export function sync(db: Db, userId: string, deps: { client?: GarminClient; now?: Date } = {}): Promise<{ changed: number; removed: number }> {
   // an account that is being unlinked: nothing starts, and nothing joins a run that is about to stop
   if (cancelled.has(userId)) return Promise.reject(stopError())
+  // a connect under way owns the link row and its own request stream: a run beside it would overwrite
+  // the session it just sealed, so it is refused rather than started
+  if (connecting.has(userId)) return Promise.reject(busyError())
   const running = inFlight.get(userId)
   if (running) return running
   lastAttempt.set(userId, Date.now())
