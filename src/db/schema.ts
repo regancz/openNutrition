@@ -649,8 +649,8 @@ export const bodyWeights = pgTable(
     date: date('date', { mode: 'string' }).notNull(),
     weightKg: real('weight_kg').notNull(),
     note: text('note'),
-    /** 'opengym' rows are kept in step with the linked openGym account; manual rows win */
-    source: text('source', { enum: ['manual', 'opengym'] }).notNull().default('manual'),
+    /** 'opengym' rows are kept in step with the linked openGym account, 'garmin' with the linked Garmin account; manual rows win */
+    source: text('source', { enum: ['manual', 'opengym', 'garmin'] }).notNull().default('manual'),
     importId: uuid('import_id').references(() => userImports.id, { onDelete: 'set null' }),
     createdAt: createdAt(),
   },
@@ -731,6 +731,134 @@ export const aiAnalyses = pgTable(
     confirmedAt: ts('confirmed_at'),
   },
   (t) => [index('ai_analyses_user_idx').on(t.userId)],
+)
+
+// -------------------------------------------------------------------- garmin --
+
+/** One recognised lift in a strength activity, with its best estimated one-rep max. */
+export interface GarminLift {
+  exercise: string
+  category: string | null
+  e1rm: number
+}
+
+export interface GarminSleep {
+  score: number | null
+  qualifier: string | null
+  durationSec: number | null
+  deepSec: number | null
+  lightSec: number | null
+  remSec: number | null
+  awakeSec: number | null
+  avgHr: number | null
+  avgSpO2: number | null
+  avgRespiration: number | null
+  restingHr: number | null
+  avgOvernightHrv: number | null
+  hrvStatus: string | null
+  bodyBatteryChange: number | null
+}
+
+export interface GarminHrv {
+  status: string | null
+  lastNightMs: number | null
+  weeklyAvgMs: number | null
+  lastNight5MinHighMs: number | null
+  baseline: unknown | null
+}
+
+export interface GarminBodyBattery {
+  min: number | null
+  max: number | null
+  current: number | null
+}
+
+export interface GarminStress {
+  avg: number | null
+  max: number | null
+}
+
+export interface GarminTraining {
+  vo2Max: number | null
+  status: unknown | null
+  loadBalance: unknown | null
+}
+
+/**
+ * A linked Garmin account. The session is kept sealed (modules/integration/garmin/session.ts): it is
+ * never logged, never in an error and never in an API response.
+ */
+export const garminLinks = pgTable('garmin_links', {
+  userId: uuid('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  /** which Garmin service the account lives on: international or China */
+  region: text('region', { enum: ['intl', 'cn'] }).notNull().default('intl'),
+  sessionCipher: text('session_cipher').notNull(),
+  tokenExpiresAt: ts('token_expires_at'),
+  displayName: text('display_name'),
+  remoteName: text('remote_name'),
+  lastSyncAt: ts('last_sync_at'),
+  lastError: text('last_error'),
+  imported: integer('imported').notNull().default(0),
+  /** the stored session no longer works and the person has to sign in again */
+  needsReauth: boolean('needs_reauth').notNull().default(false),
+  /** when the history older than the sync window was imported */
+  backfilledAt: ts('backfilled_at'),
+  createdAt: createdAt(),
+})
+
+/** One day of Garmin's own numbers for a person: body composition, dailies and the overnight summaries. */
+export const garminDays = pgTable(
+  'garmin_days',
+  {
+    userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    date: date('date', { mode: 'string' }).notNull(),
+    weightKg: real('weight_kg'),
+    bodyFat: real('body_fat'),
+    muscleMassKg: real('muscle_mass_kg'),
+    boneMassKg: real('bone_mass_kg'),
+    bodyWater: real('body_water'),
+    visceralFat: real('visceral_fat'),
+    rhr: integer('rhr'),
+    steps: integer('steps'),
+    distanceM: real('distance_m'),
+    activeKcal: integer('active_kcal'),
+    bmrKcal: integer('bmr_kcal'),
+    intensityMinutes: integer('intensity_minutes'),
+    vo2Max: real('vo2_max'),
+    sleep: jsonb('sleep').$type<GarminSleep>(),
+    hrv: jsonb('hrv').$type<GarminHrv>(),
+    bodyBattery: jsonb('body_battery').$type<GarminBodyBattery>(),
+    stress: jsonb('stress').$type<GarminStress>(),
+    training: jsonb('training').$type<GarminTraining>(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.date] })],
+)
+
+/** One Garmin activity (a run, a ride, a strength session) with what it adds up to. */
+export const garminActivities = pgTable(
+  'garmin_activities',
+  {
+    userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    activityId: text('activity_id').notNull(),
+    date: date('date', { mode: 'string' }).notNull(),
+    type: text('type'),
+    name: text('name'),
+    minutes: integer('minutes'),
+    distanceM: real('distance_m'),
+    kcal: integer('kcal'),
+    avgHr: integer('avg_hr'),
+    maxHr: integer('max_hr'),
+    sets: integer('sets'),
+    volumeKg: real('volume_kg'),
+    lifts: jsonb('lifts').$type<GarminLift[]>(),
+    /** the sets as Garmin sent them, kept so a later parser can read them again */
+    setsRaw: jsonb('sets_raw'),
+    updatedAt: updatedAt(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.activityId] })],
 )
 
 // ----------------------------------------------------------------------- push --
