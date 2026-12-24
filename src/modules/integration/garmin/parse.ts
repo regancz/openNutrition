@@ -68,6 +68,11 @@ function kg(grams: unknown): number | null {
   return g === null ? null : Math.round((g / 1000) * 10) / 10
 }
 
+/** A reading Garmin measured: it writes a negative number (-1, -2) where it measured nothing, and zero is a reading. */
+function measured(value: number | null): number | null {
+  return value !== null && value >= 0 ? value : null
+}
+
 /** One row per day Garmin weighed the person; a day without a weight, or with one no body has, is left out. */
 export function parseWeightRange(raw: unknown): GarminWeightDay[] {
   const summaries = obj(raw)?.dailyWeightSummaries
@@ -143,10 +148,12 @@ function parseBodyBattery(d: Record<string, unknown> | null): GarminBodyBattery 
   const level = descriptors.findIndex((x) => obj(x)?.key === 'bodyBatteryLevel')
   if (level < 0) return null
   const column = num(obj(descriptors[level])?.index) ?? level
-  const levels = rows.map((row) => (Array.isArray(row) ? num(row[column]) : null)).filter((n): n is number => n !== null)
-  if (!levels.length) return null
-  const last = rows[rows.length - 1]
-  return { min: Math.min(...levels), max: Math.max(...levels), current: Array.isArray(last) ? num(last[column]) : null }
+  const readings = rows.map((row) => (Array.isArray(row) ? num(row[column]) : null)).filter((n): n is number => n !== null)
+  if (!readings.length) return null
+  // a negative level is Garmin's way of saying it measured nothing at that moment
+  const levels = readings.filter((n) => n >= 0)
+  if (!levels.length) return { min: null, max: null, current: null }
+  return { min: Math.min(...levels), max: Math.max(...levels), current: levels[levels.length - 1] }
 }
 
 /** Stress and Body Battery for the day; either is null when the day has none to give. */
@@ -154,7 +161,7 @@ export function parseStress(raw: unknown): { stress: GarminStress | null; bodyBa
   const d = obj(raw)
   const avg = num(d?.avgStressLevel)
   const max = num(d?.maxStressLevel)
-  return { stress: avg === null && max === null ? null : { avg, max }, bodyBattery: parseBodyBattery(d) }
+  return { stress: avg === null && max === null ? null : { avg: measured(avg), max: measured(max) }, bodyBattery: parseBodyBattery(d) }
 }
 
 /** VO2 max, training status and load balance; the two maps are kept as Garmin sent them. */

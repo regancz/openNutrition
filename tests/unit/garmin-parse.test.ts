@@ -229,6 +229,38 @@ describe('parseStress', () => {
     expect(parseStress({ bodyBatteryValueDescriptorsDTOList: [{ key: 'timestamp', index: 0 }], bodyBatteryValuesArray: [[1766544000000]] }).bodyBattery).toBeNull()
     expect(parseStress({ bodyBatteryValueDescriptorsDTOList: [{ key: 'bodyBatteryLevel', index: 1 }], bodyBatteryValuesArray: [[1766544000000, 'high']] }).bodyBattery).toBeNull()
   })
+
+  it('reads a negative stress level as not measured, and keeps a level of zero', () => {
+    expect(parseStress({ avgStressLevel: -1, maxStressLevel: -2 })).toEqual({ stress: { avg: null, max: null }, bodyBattery: null })
+    expect(parseStress({ avgStressLevel: 0, maxStressLevel: 0 })).toEqual({ stress: { avg: 0, max: 0 }, bodyBattery: null })
+  })
+
+  it('leaves Garmin\'s not-measured rows out of the Body Battery', () => {
+    const descriptors = STRESS.bodyBatteryValueDescriptorsDTOList
+    expect(
+      parseStress({
+        bodyBatteryValueDescriptorsDTOList: descriptors,
+        bodyBatteryValuesArray: [
+          [1766544000000, 1, -1, 2],
+          [1766547600000, 1, 62, 2],
+          [1766551200000, 2, 41, 2],
+          [1766554800000, 1, -1, 2],
+          [1766558400000, 1, 55, 2],
+          [1766562000000, 1, -2, 2],
+        ],
+      }),
+    ).toEqual({ stress: null, bodyBattery: { min: 41, max: 62, current: 55 } })
+
+    expect(
+      parseStress({
+        bodyBatteryValueDescriptorsDTOList: descriptors,
+        bodyBatteryValuesArray: [
+          [1766544000000, 1, -1, 2],
+          [1766547600000, 1, -2, 2],
+        ],
+      }),
+    ).toEqual({ stress: null, bodyBattery: { min: null, max: null, current: null } })
+  })
 })
 
 describe('parseTrainingStatus', () => {
