@@ -1,10 +1,20 @@
 // The scale's body composition over a range, for the row that sits beside the tape measurements:
 // the weigh-in columns garmin_days holds for those days, newest last. Read-only.
-import { and, asc, eq, gte, lte } from 'drizzle-orm'
+import { and, asc, eq, gte, isNotNull, lte, or } from 'drizzle-orm'
 import { garminDays, garminLinks } from '@/db/schema'
 import { parseRange } from '@/modules/analytics/service'
 import { withUser } from '@/server/api'
 import { json, route } from '@/server/http'
+
+// a day Garmin filled in with steps and nothing from the scale is not body composition: it stays out
+const weighed = or(
+  isNotNull(garminDays.weightKg),
+  isNotNull(garminDays.bodyFat),
+  isNotNull(garminDays.muscleMassKg),
+  isNotNull(garminDays.boneMassKg),
+  isNotNull(garminDays.bodyWater),
+  isNotNull(garminDays.visceralFat),
+)
 
 export const GET = route(async (req) => {
   const { db, user } = await withUser(req)
@@ -22,7 +32,7 @@ export const GET = route(async (req) => {
       visceralFat: garminDays.visceralFat,
     })
     .from(garminDays)
-    .where(and(eq(garminDays.userId, user.id), gte(garminDays.date, from), lte(garminDays.date, to)))
+    .where(and(eq(garminDays.userId, user.id), gte(garminDays.date, from), lte(garminDays.date, to), weighed))
     .orderBy(asc(garminDays.date))
   return json({ linked: true, days })
 })

@@ -1,14 +1,15 @@
 // The Garmin routes: the status, connect and disconnect of a linked account, the manual refresh, and
 // the two read-only cards. Every request goes through a mocked `withUser` that hands the handler a
 // real in-memory Postgres, so what the routes read is read for real. Only the sync service is a fake
-// in the tests that time a run, and `connect` is a fake only where a refusal has to be passed on.
+// in the tests that time a run, and `connect` and `disconnect` are fakes only where a refusal has to
+// be passed on.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { eq } from 'drizzle-orm'
 import type { Db } from '@/db'
 import { garminActivities, garminDays, garminLinks, users } from '@/db/schema'
 import { HttpError } from '@/server/http'
 import { garminSecret, sealSession, type GarminSession } from '@/modules/integration/garmin/session'
-import { connect, sync } from '@/modules/integration/garmin/sync'
+import { connect, disconnect, sync } from '@/modules/integration/garmin/sync'
 import * as accountRoute from '@/app/api/v1/integration/garmin/route'
 import * as syncRoute from '@/app/api/v1/integration/garmin/sync/route'
 import * as todayRoute from '@/app/api/v1/integration/garmin/today/route'
@@ -19,7 +20,7 @@ const ctx = vi.hoisted(() => ({ db: null as unknown as Db, user: { id: '' } }))
 vi.mock('@/server/api', () => ({ withUser: async () => ({ db: ctx.db, user: ctx.user }) }))
 vi.mock('@/modules/integration/garmin/sync', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/modules/integration/garmin/sync')>()
-  return { ...actual, connect: vi.fn(actual.connect), sync: vi.fn(actual.sync) }
+  return { ...actual, connect: vi.fn(actual.connect), disconnect: vi.fn(actual.disconnect), sync: vi.fn(actual.sync) }
 })
 
 const NOW = new Date('2026-12-24T12:00:00.000Z')
@@ -38,8 +39,11 @@ beforeAll(async () => {
 afterAll(() => h.close())
 afterEach(() => {
   vi.useRealTimers()
-  vi.mocked(connect).mockClear()
-  vi.mocked(sync).mockClear()
+  // a reset, not a clear: a `...Once` a failing test never consumed must not reach the next test. A
+  // reset keeps the wrapped service in place, so the tests that use the real one still do.
+  vi.mocked(connect).mockReset()
+  vi.mocked(disconnect).mockReset()
+  vi.mocked(sync).mockReset()
 })
 
 /** A fresh account per test, and the one the mocked `withUser` answers for: no test sees another's rows. */
@@ -89,6 +93,14 @@ describe('status, connect and disconnect', () => {
     await account()
     vi.mocked(connect).mockRejectedValueOnce(new HttpError(409, code, 'The account is busy'))
     const r = await call(accountRoute.POST, 'POST', '/api/v1/integration/garmin', { body: { ticket: 'ST-abc' } })
+    expect(r.status).toBe(409)
+    expect(r.json).toEqual({ error: { code, message: 'The account is busy' } })
+  })
+
+  it.each(['garmin_sync_running', 'garmin_sync_cancelled'])('passes a 409 %s from disconnect on unchanged', async (code) => {
+    await account()
+    vi.mocked(disconnect).mockRejectedValueOnce(new HttpError(409, code, 'The account is busy'))
+    const r = await call(accountRoute.DELETE, 'DELETE', '/api/v1/integration/garmin?removeImported=1')
     expect(r.status).toBe(409)
     expect(r.json).toEqual({ error: { code, message: 'The account is busy' } })
   })
@@ -259,6 +271,19 @@ describe('the today card', () => {
     })
   })
 
+  it('orders the activities by the number in the id, not by its digits', async () => {
+    const id = await account()
+    await linked(id)
+    await db.insert(garminActivities).values([
+      { userId: id, activityId: '100', date: TODAY, name: 'Hundred' },
+      { userId: id, activityId: '9', date: TODAY, name: 'Nine' },
+      { userId: id, activityId: '10', date: TODAY, name: 'Ten' },
+    ])
+    const r = await call(todayRoute.GET, 'GET', `/api/v1/integration/garmin/today?date=${TODAY}`)
+    expect(r.status).toBe(200)
+    expect(r.json.activities.map((activity: { activityId: string }) => activity.activityId)).toEqual(['9', '10', '100'])
+  })
+
   it('takes the server today when no date is asked for', async () => {
     vi.useFakeTimers({ now: NOW, toFake: ['Date'] })
     const id = await account()
@@ -275,6 +300,15 @@ describe('the today card', () => {
     const r = await call(todayRoute.GET, 'GET', `/api/v1/integration/garmin/today?date=${TODAY}`)
     expect(r.status).toBe(200)
     expect(r.json).toEqual({ linked: false, date: TODAY, day: null, activities: [] })
+  })
+
+  it('answers a linked account that has nothing for the day asked for', async () => {
+    const id = await account()
+    await linked(id)
+    await db.insert(garminDays).values({ userId: id, date: YESTERDAY, steps: 4000 })
+    const r = await call(todayRoute.GET, 'GET', `/api/v1/integration/garmin/today?date=${TODAY}`)
+    expect(r.status).toBe(200)
+    expect(r.json).toEqual({ linked: true, date: TODAY, day: null, activities: [] })
   })
 })
 
@@ -301,6 +335,25 @@ describe('the body composition range', () => {
       days: [
         { date: '2026-12-10', weightKg: 71, bodyFat: null, muscleMassKg: 55.5, boneMassKg: null, bodyWater: null, visceralFat: null },
         { date: '2026-12-20', weightKg: 70.5, bodyFat: 18.25, muscleMassKg: null, boneMassKg: null, bodyWater: null, visceralFat: null },
+      ],
+    })
+  })
+
+  it('leaves out a day that carries nothing from the scale', async () => {
+    const id = await account()
+    await linked(id)
+    await db.insert(garminDays).values([
+      { userId: id, date: '2026-12-15', steps: 8000, rhr: 51 },
+      { userId: id, date: '2026-12-18', bodyWater: 55.25 },
+      { userId: id, date: '2026-12-20', weightKg: 70.5 },
+    ])
+    const r = await call(bodyRoute.GET, 'GET', '/api/v1/integration/garmin/body?from=2026-12-01&to=2026-12-24')
+    expect(r.status).toBe(200)
+    expect(r.json).toEqual({
+      linked: true,
+      days: [
+        { date: '2026-12-18', weightKg: null, bodyFat: null, muscleMassKg: null, boneMassKg: null, bodyWater: 55.25, visceralFat: null },
+        { date: '2026-12-20', weightKg: 70.5, bodyFat: null, muscleMassKg: null, boneMassKg: null, bodyWater: null, visceralFat: null },
       ],
     })
   })

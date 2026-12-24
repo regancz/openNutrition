@@ -58,5 +58,14 @@ export const GET = route(async (req) => {
     .from(garminActivities)
     .where(and(eq(garminActivities.userId, user.id), eq(garminActivities.date, today)))
     .orderBy(asc(garminActivities.activityId))
+  // Garmin's ids are numbers that grow with time, so read as numbers they order the day the way it
+  // happened; read as text a 9-digit id would come after an 11-digit one. Ids that are not all digits
+  // keep the order the database gave.
+  if (activities.every((activity) => /^\d+$/.test(activity.activityId)))
+    activities.sort((a, b) => {
+      const x = BigInt(a.activityId)
+      const y = BigInt(b.activityId)
+      return x < y ? -1 : x > y ? 1 : 0
+    })
   return json({ linked: true, date: today, day: row ?? null, activities })
 })
