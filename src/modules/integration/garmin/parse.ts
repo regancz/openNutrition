@@ -1,0 +1,228 @@
+// What Garmin's consumer API sends, read into the rows the sync service writes. Pure: no database,
+// no network, and nothing here throws on a payload it cannot read. A field that is missing or of
+// the wrong type becomes null, a day or an activity that cannot be read is left out.
+import { e1rm } from '@/lib/training'
+import type { GarminBodyBattery, GarminHrv, GarminLift, GarminSleep, GarminStress, GarminTraining } from '@/db/schema'
+
+/** One day Garmin weighed the person: weight in kilograms, the rest as Garmin measures it. */
+export interface GarminWeightDay {
+  date: string
+  weightKg: number
+  bodyFat: number | null
+  muscleMassKg: number | null
+  boneMassKg: number | null
+  bodyWater: number | null
+  visceralFat: number | null
+}
+
+/** The day's movement. Garmin's own food log (`consumedKilocalories`) is never read. */
+export interface GarminDailySummary {
+  steps: number | null
+  distanceM: number | null
+  activeKcal: number | null
+  bmrKcal: number | null
+  intensityMinutes: number | null
+  rhr: number | null
+}
+
+export interface GarminActivityRow {
+  activityId: string
+  date: string
+  type: string
+  name: string
+  minutes: number | null
+  distanceM: number | null
+  kcal: number | null
+  avgHr: number | null
+  maxHr: number | null
+}
+
+export interface GarminExerciseSets {
+  sets: number
+  volumeKg: number
+  lifts: GarminLift[]
+  /** the sets as Garmin sent them, kept so a later parser can read them again */
+  raw: unknown
+}
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+
+/** A plain object, or null for anything else (an array is not one). */
+function obj(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+}
+
+/** A finite number, or null. */
+function num(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/** A string, or null. */
+function str(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+/** Grams as kilograms, to a tenth: Garmin's 30399 g of muscle is 30.4 kg. */
+function kg(grams: unknown): number | null {
+  const g = num(grams)
+  return g === null ? null : Math.round((g / 1000) * 10) / 10
+}
+
+/** One row per day Garmin weighed the person; a day without a weight, or with one no body has, is left out. */
+export function parseWeightRange(raw: unknown): GarminWeightDay[] {
+  const summaries = obj(raw)?.dailyWeightSummaries
+  if (!Array.isArray(summaries)) return []
+  const days: GarminWeightDay[] = []
+  for (const summary of summaries) {
+    const w = obj(obj(summary)?.latestWeight)
+    if (!w) continue
+    const date = str(w.calendarDate)
+    const weightKg = kg(w.weight)
+    if (!date || !ISO_DATE.test(date) || weightKg === null || weightKg < 20 || weightKg > 400) continue
+    days.push({ date, weightKg, bodyFat: num(w.bodyFat), muscleMassKg: kg(w.muscleMass), boneMassKg: kg(w.boneMass), bodyWater: num(w.bodyWater), visceralFat: num(w.visceralFat) })
+  }
+  return days
+}
+
+export function parseDailySummary(raw: unknown): GarminDailySummary {
+  const d = obj(raw) ?? {}
+  const moderate = num(d.moderateIntensityMinutes)
+  const vigorous = num(d.vigorousIntensityMinutes)
+  return {
+    steps: num(d.totalSteps),
+    distanceM: num(d.totalDistanceMeters),
+    activeKcal: num(d.activeKilocalories),
+    bmrKcal: num(d.bmrKilocalories),
+    intensityMinutes: moderate === null && vigorous === null ? null : (moderate ?? 0) + (vigorous ?? 0),
+    rhr: num(d.restingHeartRate),
+  }
+}
+
+/** The night as Garmin scored it, or null when the day carries no sleep at all. */
+export function parseSleep(raw: unknown): GarminSleep | null {
+  const top = obj(raw)
+  const dto = obj(top?.dailySleepDTO)
+  if (!top || !dto) return null
+  const overall = obj(obj(dto.sleepScores)?.overall)
+  return {
+    score: num(overall?.value),
+    qualifier: str(overall?.qualifierKey),
+    durationSec: num(dto.sleepTimeSeconds),
+    deepSec: num(dto.deepSleepSeconds),
+    lightSec: num(dto.lightSleepSeconds),
+    remSec: num(dto.remSleepSeconds),
+    awakeSec: num(dto.awakeSleepSeconds),
+    avgHr: num(dto.avgHeartRate),
+    avgSpO2: num(dto.averageSpO2Value),
+    avgRespiration: num(dto.averageRespirationValue),
+    restingHr: num(top.restingHeartRate),
+    avgOvernightHrv: num(top.avgOvernightHrv),
+    hrvStatus: str(top.hrvStatus),
+    bodyBatteryChange: num(top.bodyBatteryChange),
+  }
+}
+
+/** The overnight HRV summary, with Garmin's baseline kept as it came. */
+export function parseHrv(raw: unknown): GarminHrv | null {
+  const summary = obj(obj(raw)?.hrvSummary)
+  if (!summary) return null
+  return {
+    status: str(summary.status),
+    lastNightMs: num(summary.lastNightAvg),
+    weeklyAvgMs: num(summary.weeklyAvg),
+    lastNight5MinHighMs: num(summary.lastNight5MinHigh),
+    baseline: summary.baseline ?? null,
+  }
+}
+
+/** Body Battery over the day: the level column, wherever the descriptors say it is. */
+function parseBodyBattery(d: Record<string, unknown> | null): GarminBodyBattery | null {
+  const rows = d?.bodyBatteryValuesArray
+  const descriptors = d?.bodyBatteryValueDescriptorsDTOList
+  if (!Array.isArray(rows) || !Array.isArray(descriptors)) return null
+  const level = descriptors.findIndex((x) => obj(x)?.key === 'bodyBatteryLevel')
+  if (level < 0) return null
+  const column = num(obj(descriptors[level])?.index) ?? level
+  const levels = rows.map((row) => (Array.isArray(row) ? num(row[column]) : null)).filter((n): n is number => n !== null)
+  if (!levels.length) return null
+  const last = rows[rows.length - 1]
+  return { min: Math.min(...levels), max: Math.max(...levels), current: Array.isArray(last) ? num(last[column]) : null }
+}
+
+/** Stress and Body Battery for the day; either is null when the day has none to give. */
+export function parseStress(raw: unknown): { stress: GarminStress | null; bodyBattery: GarminBodyBattery | null } {
+  const d = obj(raw)
+  const avg = num(d?.avgStressLevel)
+  const max = num(d?.maxStressLevel)
+  return { stress: avg === null && max === null ? null : { avg, max }, bodyBattery: parseBodyBattery(d) }
+}
+
+/** VO2 max, training status and load balance; the two maps are kept as Garmin sent them. */
+export function parseTrainingStatus(raw: unknown): GarminTraining | null {
+  const d = obj(raw)
+  if (!d) return null
+  const vo2Max = num(obj(obj(d.mostRecentVO2Max)?.generic)?.vo2MaxPreciseValue)
+  const status = obj(d.mostRecentTrainingStatus)?.latestTrainingStatusData ?? null
+  const loadBalance = obj(d.mostRecentTrainingLoadBalance)?.metricsTrainingLoadBalanceDTOMap ?? null
+  if (vo2Max === null && status === null && loadBalance === null) return null
+  return { vo2Max, status, loadBalance }
+}
+
+/** One row per activity Garmin listed; a row that has no id, date, name or type is left out. */
+export function parseActivities(raw: unknown): GarminActivityRow[] {
+  if (!Array.isArray(raw)) return []
+  const rows: GarminActivityRow[] = []
+  for (const entry of raw) {
+    const a = obj(entry)
+    if (!a) continue
+    const activityId = typeof a.activityId === 'number' ? String(a.activityId) : str(a.activityId)
+    const start = str(a.startTimeLocal)
+    const date = start ? start.slice(0, 10) : null
+    const name = str(a.activityName)
+    const type = str(obj(a.activityType)?.typeKey)
+    if (!activityId || !date || !ISO_DATE.test(date) || name === null || type === null) continue
+    const duration = num(a.duration)
+    rows.push({
+      activityId,
+      date,
+      type,
+      name,
+      minutes: duration !== null && duration > 0 ? Math.round(duration / 60) : null,
+      distanceM: num(a.distance),
+      kcal: num(a.calories),
+      avgHr: num(a.averageHR),
+      maxHr: num(a.maxHR),
+    })
+  }
+  return rows
+}
+
+/**
+ * The working sets of a strength activity: how many, how much they add up to, and the best estimated
+ * one-rep max of each exercise. Garmin's weight is in grams. `e1rm()` refuses to guess above twelve
+ * reps, so a set of fifteen counts as work but gives no lift.
+ */
+export function parseExerciseSets(raw: unknown): GarminExerciseSets {
+  const entries = Array.isArray(raw) ? raw : obj(raw)?.exerciseSets
+  const best = new Map<string, GarminLift>()
+  let sets = 0
+  let volumeKg = 0
+  if (Array.isArray(entries)) {
+    for (const entry of entries) {
+      const s = obj(entry)
+      if (!s || s.setType !== 'ACTIVE') continue
+      sets++
+      const reps = num(s.repetitionCount)
+      const grams = num(s.weight)
+      if (reps === null || grams === null || reps <= 0 || grams <= 0) continue
+      const weightKg = grams / 1000
+      volumeKg += reps * weightKg
+      const exercise = Array.isArray(s.exercises) ? obj(s.exercises[0]) : null
+      const name = str(exercise?.name)
+      const estimate = name ? e1rm(weightKg, reps) : null
+      if (!name || estimate === null) continue
+      if (estimate > (best.get(name)?.e1rm ?? 0)) best.set(name, { exercise: name, category: str(exercise?.category), e1rm: estimate })
+    }
+  }
+  return { sets, volumeKg, lifts: [...best.values()], raw }
+}
