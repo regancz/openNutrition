@@ -12,6 +12,7 @@ import { whatFits } from '@/lib/client/suggest'
 import { nutrientsFor } from '@/lib/nutrients/calc'
 import Icon from '@/components/Icon'
 import { ActivityRings } from '@/components/ActivityRings'
+import { GarminCard } from './GarminCard'
 import { DrinkSheet, quickWater } from '@/components/DrinkSheet'
 import { PlanDaySheet } from '@/components/PlanDaySheet'
 import { dayText } from '@/lib/aiText'
@@ -267,6 +268,8 @@ export default function TodayPage() {
           )}
         </section>
 
+        {/* what Garmin recorded for today, under the rings it sits beside */}
+        {date === today && <GarminCard />}
         {date === today && <GettingStarted />}
         {date === today && <UpdateCard />}
         {date === today && <WhatsNew />}

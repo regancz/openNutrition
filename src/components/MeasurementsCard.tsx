@@ -26,6 +26,9 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
   const { t, fmt, user } = useApp()
   const today = localISO()
   const data = useApi<{ items: Row[] }>(`/api/v1/measurements?from=${addDays(today, -365)}&to=${today}`)
+  // the scale's own body fat, beside the tape: a request that failed (the app on the phone alone has
+  // no Garmin route) or an account that is not linked reads as no scale
+  const body = useApi<{ linked: boolean; days: { date: string; bodyFat: number | null }[] }>(`/api/v1/integration/garmin/body?from=${addDays(today, -365)}&to=${today}`)
   const [log, setLog] = useState(false)
   const [open, setOpen] = useState<MeasureKind | null>(null)
   const [date, setDate] = useState(today)
@@ -51,6 +54,10 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
   const tapeDate = [latest('neck')?.date, latest('waist')?.date].filter(Boolean).sort().at(-1)
   const measuredNewer = !!latest('bodyFat') && !!tapeDate && latest('bodyFat')!.date >= tapeDate
   const navy = measuredNewer ? null : navyBodyFat(profile?.sex, profile?.heightCm, { neck: latest('neck')?.value, waist: latest('waist')?.value, hips: latest('hips')?.value })
+  // the newest day the scale sent: its body fat, read-only, and never one of the measurements above,
+  // so the tape estimate and its "measured is newer" test stay as they were
+  const scale = !body.error && body.data?.linked ? body.data.days.at(-1) : undefined
+  const scaleFat = scale && scale.bodyFat !== null ? { date: scale.date, bodyFat: scale.bodyFat } : null
   // started on the tape but the estimate cannot be made yet: say what is missing
   const navyMissing = navy !== null || measuredNewer || (!latest('neck') && !latest('waist'))
     ? []
@@ -124,6 +131,15 @@ export function MeasurementsCard({ short, monthName }: { short: (d: string) => s
               <span className="lrow-c"><Icon name="chevronRight" /></span>
             </button>
           ))}
+          {scaleFat && (
+            <div className="lrow">
+              <span className="lrow-m">
+                <span className="lrow-t">{t('measure.garminBodyFat')}</span>
+                <span className="lrow-s">{fmt.date(scaleFat.date, { day: 'numeric', month: 'short' })}</span>
+              </span>
+              <span className="lrow-v num">{fmt.num(scaleFat.bodyFat, 1)} <small className="dim">%</small></span>
+            </div>
+          )}
           {whtr !== null && (
             <div className="lrow">
               <span className="lrow-m">

@@ -543,3 +543,18 @@ export async function linkedUserIds(db: Db): Promise<string[]> {
   const rows = await db.select({ userId: garminLinks.userId }).from(garminLinks).where(eq(garminLinks.needsReauth, false))
   return rows.map((row) => row.userId)
 }
+
+/**
+ * One pass over those accounts, each offered a sync in turn. An account that fails is not the end of
+ * the pass: the others still get theirs. Nothing is logged here, so no message of a failure can
+ * carry a session; a run that failed has already left its reason on its link.
+ */
+export async function garminTick(db: Db, syncUser: (db: Db, userId: string) => Promise<void> = syncIfStale): Promise<void> {
+  for (const userId of await linkedUserIds(db)) {
+    try {
+      await syncUser(db, userId)
+    } catch {
+      // this account is done; the pass goes on
+    }
+  }
+}

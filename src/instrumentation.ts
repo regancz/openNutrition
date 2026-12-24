@@ -13,6 +13,7 @@ export async function register() {
   g.__onReminders = true
   const { getDb } = await import('./db')
   const { fastingTick, logReminderTick, proteinNudgeTick, supplementTick, weighInTick, waterTick, weeklyTick } = await import('./modules/push/service')
+  const { garminTick } = await import('./modules/integration/garmin/sync')
   const run = async () => {
     try {
       await waterTick(await getDb())
@@ -53,9 +54,20 @@ export async function register() {
       console.error('supplement reminders:', (e as Error).message)
     }
   }
+  // Garmin: the same stale check a page makes, for accounts nobody has open. A run that failed is
+  // already on its link, so a pass that cannot even list the accounts only says so.
+  const runGarmin = async () => {
+    try {
+      await garminTick(await getDb())
+    } catch (e) {
+      console.error('garmin sync:', (e as Error).message)
+    }
+  }
   setTimeout(run, 30_000)
+  setTimeout(runGarmin, 30_000)
   setInterval(run, 5 * 60_000)
   setInterval(runSupp, 60_000)
+  setInterval(runGarmin, 6 * 60 * 60_000)
 }
 
 // `docker stop` sends SIGTERM. Node as PID 1 ignores it without a handler, so Docker waited 10 s and

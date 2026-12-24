@@ -3,6 +3,11 @@
 Newest first. Each release is a `## vX.Y.Z (YYYY-MM-DD)` section, and the release notes on GitHub are
 that section. Written for the people using the app: what changed for them, short.
 
+## Unreleased
+
+**New**
+- Connect your Garmin account (Settings, Garmin) and see what it recorded on Today: last night's sleep and HRV, Body Battery, resting heart rate, steps, active energy and the day's activities, plus your scale's body fat beside the tape measurements. openNutrition only reads from Garmin, your Garmin food log is never imported, and none of it changes your targets. It syncs by itself in the background, and your Garmin password never reaches the server.
+
 ## v0.3.3 (2026-12-13)
 
 Mostly fixes from your reports, better starting targets after a long review from a lifter in Discord, and a few of your ideas. Thank you!
