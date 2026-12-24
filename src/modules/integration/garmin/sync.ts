@@ -297,8 +297,12 @@ async function runConnect(db: Db, userId: string, region: GarminRegion, pasted: 
   const { displayName, remoteName } = readProfile(await client.profile())
 
   // the same Garmin account signing in again (a new session, not a new person): what was imported
-  // stays imported, so the run that follows reads the last days instead of the whole history again
-  const [previous] = await db.select({ displayName: garminLinks.displayName, backfilledAt: garminLinks.backfilledAt, imported: garminLinks.imported }).from(garminLinks).where(eq(garminLinks.userId, userId))
+  // stays imported, and the last sync stays where it was, so the run that follows reads the last
+  // days instead of the whole history again, and a gap since that sync is read rather than skipped
+  const [previous] = await db
+    .select({ displayName: garminLinks.displayName, lastSyncAt: garminLinks.lastSyncAt, backfilledAt: garminLinks.backfilledAt, imported: garminLinks.imported })
+    .from(garminLinks)
+    .where(eq(garminLinks.userId, userId))
   const same = previous && previous.displayName === displayName ? previous : null
 
   const values = {
@@ -307,7 +311,7 @@ async function runConnect(db: Db, userId: string, region: GarminRegion, pasted: 
     tokenExpiresAt: current.expiresAt,
     displayName,
     remoteName,
-    lastSyncAt: null,
+    lastSyncAt: same?.lastSyncAt ?? null,
     lastError: null,
     imported: same?.imported ?? 0,
     needsReauth: false,

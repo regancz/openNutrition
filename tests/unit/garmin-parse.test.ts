@@ -175,6 +175,13 @@ describe('parseSleep', () => {
     })
   })
 
+  it('keeps a negative Body Battery change: it is a delta, not a reading', () => {
+    // a night that drained the Body Battery is a real, negative change
+    expect(parseSleep({ ...SLEEP, bodyBatteryChange: -12 })?.bodyBatteryChange).toBe(-12)
+    // and one Garmin never sent is still nothing
+    expect(parseSleep({ dailySleepDTO: SLEEP.dailySleepDTO })?.bodyBatteryChange).toBeNull()
+  })
+
   it('has no night without a sleep DTO, and none when every field of one is unreadable', () => {
     expect(parseSleep(null)).toBeNull()
     expect(parseSleep({})).toBeNull()
@@ -408,8 +415,9 @@ describe('Garmin\'s not-measured numbers', () => {
     // the day's resting heart rate, where zero is a reading
     expect(parseDailySummary({ restingHeartRate: -1 }).rhr).toBeNull()
     expect(parseDailySummary({ restingHeartRate: 0 }).rhr).toBe(0)
-    // last night: what was measured stays, what was not is gone
-    expect(parseSleep({ dailySleepDTO: { sleepScores: { overall: { value: 82, qualifierKey: 'GOOD' } }, sleepTimeSeconds: -1, deepSleepSeconds: -1, lightSleepSeconds: -1, remSleepSeconds: -1, awakeSleepSeconds: -1, avgHeartRate: 55, averageSpO2Value: -1, averageRespirationValue: -1 }, restingHeartRate: -1, avgOvernightHrv: -1, hrvStatus: 'BALANCED', bodyBatteryChange: -1 })).toEqual({
+    // last night: what was measured stays, what was not is gone (the Body Battery change is a delta,
+    // so it is not filtered: it has a test of its own above)
+    expect(parseSleep({ dailySleepDTO: { sleepScores: { overall: { value: 82, qualifierKey: 'GOOD' } }, sleepTimeSeconds: -1, deepSleepSeconds: -1, lightSleepSeconds: -1, remSleepSeconds: -1, awakeSleepSeconds: -1, avgHeartRate: 55, averageSpO2Value: -1, averageRespirationValue: -1 }, restingHeartRate: -1, avgOvernightHrv: -1, hrvStatus: 'BALANCED' })).toEqual({
       score: 82,
       qualifier: 'GOOD',
       durationSec: null,
@@ -429,6 +437,15 @@ describe('Garmin\'s not-measured numbers', () => {
     expect(parseSleep({ dailySleepDTO: { sleepScores: { overall: { value: -1 } }, sleepTimeSeconds: -1, avgHeartRate: -1 }, avgOvernightHrv: -1 })).toBeNull()
     // and the HRV summary
     expect(parseHrv({ hrvSummary: { status: 'BALANCED', lastNightAvg: -1, weeklyAvg: -2, lastNight5MinHigh: -1, baseline: { lowUpper: 30 } } })).toEqual({ status: 'BALANCED', lastNightMs: null, weeklyAvgMs: null, lastNight5MinHighMs: null, baseline: { lowUpper: 30 } })
+  })
+
+  it('reads a not-measured muscle mass and bone mass as nothing, not as zero kilograms', () => {
+    // Garmin writes its -1 in grams: turned into kilograms without the filter it would be a real 0 kg
+    expect(parseWeightRange({ dailyWeightSummaries: [{ latestWeight: { calendarDate: '2026-12-18', weight: 64500, muscleMass: -1, boneMass: -2 } }] })).toEqual([
+      { date: '2026-12-18', weightKg: 64.5, bodyFat: null, muscleMassKg: null, boneMassKg: null, bodyWater: null, visceralFat: null },
+    ])
+    // and what it did measure is still grams turned into kilograms
+    expect(parseWeightRange({ dailyWeightSummaries: [{ latestWeight: { calendarDate: '2026-12-18', weight: 64500, muscleMass: 30399, boneMass: 3210 } }] })[0]).toMatchObject({ muscleMassKg: 30.4, boneMassKg: 3.2 })
   })
 })
 

@@ -74,12 +74,6 @@ function toKg(grams: number): number {
   return Math.round((grams / 1000) * 10) / 10
 }
 
-/** The same, for a field Garmin may not have sent. */
-function kg(grams: unknown): number | null {
-  const g = num(grams)
-  return g === null ? null : toKg(g)
-}
-
 /** A reading Garmin measured: it writes a negative number (-1, -2) where it measured nothing, and zero is a reading. */
 function measured(value: number | null): number | null {
   return value !== null && value >= 0 ? value : null
@@ -87,6 +81,15 @@ function measured(value: number | null): number | null {
 
 /** A reading of a field Garmin may not have measured: the number, or null where it measured nothing. */
 const reading = (value: unknown): number | null => measured(num(value))
+
+/**
+ * Grams as kilograms, for a field Garmin may not have measured: its -1 is nothing measured, which
+ * must not become a real zero kilograms, so the reading is taken before the grams are turned.
+ */
+function measuredKg(grams: unknown): number | null {
+  const g = reading(grams)
+  return g === null ? null : toKg(g)
+}
 
 /** An object with no field in it: Garmin sends one where it has nothing to say. */
 function isEmptyObject(value: unknown): boolean {
@@ -110,7 +113,7 @@ export function parseWeightRange(raw: unknown): GarminWeightDay[] {
     const grams = num(w.weight)
     // weighed in grams, before the tenth of a kilogram: 19 960 g is under 20 kg whatever it rounds to
     if (!date || !isDay(date) || grams === null || grams < 20_000 || grams > 400_000) continue
-    days.push({ date, weightKg: toKg(grams), bodyFat: reading(w.bodyFat), muscleMassKg: kg(w.muscleMass), boneMassKg: kg(w.boneMass), bodyWater: reading(w.bodyWater), visceralFat: reading(w.visceralFat) })
+    days.push({ date, weightKg: toKg(grams), bodyFat: reading(w.bodyFat), muscleMassKg: measuredKg(w.muscleMass), boneMassKg: measuredKg(w.boneMass), bodyWater: reading(w.bodyWater), visceralFat: reading(w.visceralFat) })
   }
   return days
 }
@@ -149,7 +152,8 @@ export function parseSleep(raw: unknown): GarminSleep | null {
     restingHr: reading(top.restingHeartRate),
     avgOvernightHrv: reading(top.avgOvernightHrv),
     hrvStatus: str(top.hrvStatus),
-    bodyBatteryChange: reading(top.bodyBatteryChange),
+    // a delta, not a reading: a night that drained the Body Battery is a negative number
+    bodyBatteryChange: num(top.bodyBatteryChange),
   }
   return isNothing(night) ? null : night
 }

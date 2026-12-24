@@ -12,11 +12,12 @@ Settings, Garmin. Three steps:
 2. When Garmin sends you back, copy the whole address of that page from the browser bar.
 3. Paste it here and press Connect. A ticket works once, so do it right away.
 
-The first import then starts by itself and can take a quarter of an hour or more: about 91 days of
-wellness data are read one request at a time, 1.5 seconds apart, and the activities and weigh-ins
-come last. Settings says so while it does. From then on a sync starts when you open Today or the
-calendar and the last one is older than three hours, and in the background at start-up and every six
-hours after that.
+The first import then starts by itself and can take a quarter of an hour or more: the weigh-ins come
+first, in one request for the whole range, then about 91 days of wellness data are read one request at
+a time, 1.5 seconds apart, and the activities after those days. Only the writes of the weigh-ins to
+the weight table come after the days. Settings says so while it does. From then on a sync starts when
+you open Today or the calendar and the last one is older than three hours, and in the background at
+start-up and every six hours after that.
 
 This uses Garmin's consumer API for personal use, not a Garmin business integration: it is the same
 API Garmin's own phone app calls, for one person's own account, and nothing here is offered as a

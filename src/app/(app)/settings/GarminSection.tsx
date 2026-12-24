@@ -76,7 +76,7 @@ function GarminPanel() {
           />
           {data.backfilling && <Row icon="clock" tint="var(--grey)" title={t('gm.backfilling')} />}
           {data.needsReauth && (
-            // unlink only: everything Garmin imported stays, and the next connect imports the history again
+            // unlink only: everything Garmin imported stays, and the next connect carries on from the last sync instead of importing the history again
             <Row icon="warning" tint="var(--orange)" title={t('gm.reauth')} onClick={() => void run('reauth', async () => { await api('/api/v1/integration/garmin', { method: 'DELETE' }) })} />
           )}
           <Row

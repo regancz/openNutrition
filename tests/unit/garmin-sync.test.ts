@@ -411,6 +411,50 @@ describe('connect', () => {
     expect(link.backfilledAt).toBeNull()
   })
 
+  it('reads the whole gap when the same account reconnects after ten days without a sync', async () => {
+    const id = await account()
+    const tenDaysAgo = new Date(NOW.getTime() - 10 * 86_400_000)
+    await linked(id, { lastSyncAt: tenDaysAgo, backfilledAt: tenDaysAgo })
+    const fake = fakeClient({ summary: DAILY_SUMMARY })
+
+    await connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: fake.client, fetchImpl: tokenEndpoint(), now: NOW })
+
+    // the same account: the last sync stays where it was, beside what was imported before
+    let link = await linkOf(id)
+    expect(link.lastSyncAt).toEqual(tenDaysAgo)
+    expect(link.backfilledAt).toEqual(tenDaysAgo)
+
+    // the connect stored the token's expiry against the real clock: it is set against this test's
+    // clock so that the run that follows uses the stored session whatever the time of day
+    const expiry = new Date(NOW.getTime() + 60 * 60_000)
+    await db.update(garminLinks).set({ tokenExpiresAt: expiry }).where(eq(garminLinks.userId, id))
+    const after = fakeClient({ summary: DAILY_SUMMARY })
+    await sync(db, id, { client: after.client, now: NOW })
+
+    // from that last sync and three days more to a day past today: no day of the gap is left unread
+    expect(after.asked.weightRange).toEqual([['2026-12-11', TOMORROW]])
+    expect(after.calls.dailySummary).toBe(15) // 2026-12-11 to 2026-12-25
+    const dates = (await daysOf(id)).map((d) => d.date)
+    expect(dates).toHaveLength(15)
+    expect(dates[0]).toBe('2026-12-11')
+    expect(dates.at(-1)).toBe(TOMORROW)
+
+    // another Garmin account on the same row starts from scratch: no last sync, no imported history
+    const other = fakeClient({ profile: { displayName: 'someone-else', fullName: 'Other Person' }, summary: DAILY_SUMMARY })
+    await connect(db, id, { region: 'intl', ticket: 'ST-abc.def~1' }, { client: other.client, fetchImpl: tokenEndpoint(), now: NOW })
+
+    link = await linkOf(id)
+    expect(link.displayName).toBe('someone-else')
+    expect(link.lastSyncAt).toBeNull()
+    expect(link.backfilledAt).toBeNull()
+    await db.update(garminLinks).set({ tokenExpiresAt: expiry }).where(eq(garminLinks.userId, id))
+    const first = fakeClient()
+    await sync(db, id, { client: first.client, now: NOW })
+
+    expect(first.asked.weightRange).toEqual([['2025-11-20', TOMORROW]]) // the whole 400 days again
+    expect(first.calls.dailySummary).toBe(91)
+  })
+
   it('refuses to connect while a sync is running: one request stream per account', async () => {
     const id = await account()
     const before = await linked(id)
